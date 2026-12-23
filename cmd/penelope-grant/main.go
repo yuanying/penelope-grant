@@ -1,0 +1,150 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/yuanying/penelope-grant/internal/access"
+	"github.com/yuanying/penelope-grant/internal/cert"
+	"github.com/yuanying/penelope-grant/internal/checkout"
+	"github.com/yuanying/penelope-grant/internal/config"
+	"github.com/yuanying/penelope-grant/internal/grant"
+	"github.com/yuanying/penelope-grant/internal/node"
+	"github.com/yuanying/penelope-grant/internal/receipt"
+	"golang.org/x/crypto/ssh"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		// Errors can contain paths or untrusted JSON fragments.
+		fmt.Fprintf(os.Stderr, "失敗: %q\n", err.Error())
+		os.Exit(access.Code(err))
+	}
+}
+
+func run(args []string) error {
+	flags := flag.NewFlagSet("penelope-grant", flag.ContinueOnError)
+	dir := flags.String("config", "", "設定リポジトリのルート（必須）")
+	agent := flags.String("agent", "", "住人名（複数なら必須）")
+	label := flags.String("ca", "", "この Mac の CA ラベル（grant のみ）")
+	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
+	flags.Usage = func() {
+		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID  (revoke, deploy は準備中)")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	op, id := flags.Arg(0), flags.Arg(1)
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	root := filepath.Dir(filepath.Dir(exe))
+	built, code, settings := checkout.Build(root), checkout.Inspect(root), checkout.Inspect(*dir)
+	fmt.Printf("コード %s\n設定 %s\n", built, settings)
+	if built != code {
+		fmt.Println("コードの checkout（ビルド時と相違）", code)
+	}
+	nodeOp := op == "revoke" || op == "deploy"
+	if nodeOp && *dir == "" {
+		return node.Run(op)
+	}
+	validOp := nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
+	if *dir == "" || !validOp || op != "grant" && (*label != "" || *minutes != 0) {
+		flags.Usage()
+		return errors.New("引数を確認してください")
+	}
+	path := filepath.Join(*dir, "grant.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Decode(data)
+	if err != nil {
+		return err
+	}
+	rows := cert.Identities()
+	for _, ca := range cfg.CAs {
+		key, err := config.Key(ca.PublicKey, ssh.KeyAlgoSKECDSA256)
+		if err != nil {
+			return err
+		}
+		fp := ssh.FingerprintSHA256(key)
+		fmt.Printf("CA %s %s %s\n", ca.Label, fp, cert.Expiry(rows, fp, time.Now()))
+	}
+	a, err := cfg.Select(*agent)
+	if err != nil {
+		return err
+	}
+	if nodeOp {
+		return node.Run(op)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	store := filepath.Join(home, ".local", "state", "penelope-grant")
+	client := access.Client{Agent: a, SSH: "/usr/bin/ssh"}
+	s := grant.Session{Agent: a, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: receipt.Store(store)}
+	switch op {
+	case "list":
+		return s.List()
+	case "deny":
+		if err := s.Deny(id); err != nil {
+			return err
+		}
+		fmt.Println("断りました", id)
+		return nil
+	}
+	s.Check = func() error {
+		if !built.Clean() || !settings.Matches(data) {
+			return errors.New("版が不明・未コミット・変更あり。両方の checkout とビルドを確認してください")
+		}
+		return nil
+	}
+	if err := s.Check(); err != nil {
+		return err
+	}
+	if len(cfg.CAs) == 1 && *label == "" {
+		*label = cfg.CAs[0].Label
+	}
+	i := slices.IndexFunc(cfg.CAs, func(c config.CA) bool { return c.Label == *label })
+	if i < 0 {
+		return errors.New("--ca でこの Mac のラベルを指定してください")
+	}
+	s.CA = cfg.CAs[i]
+	keyPath := filepath.Join(home, ".ssh", "id_ecdsa_sk_rk_"+s.CA.Label)
+	pub, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		return err
+	}
+	key, _, options, rest, err := ssh.ParseAuthorizedKey(pub)
+	if err != nil || len(options) != 0 || len(rest) != 0 || !bytes.Equal(ssh.MarshalAuthorizedKey(key), []byte(s.CA.PublicKey+"\n")) {
+		return errors.New("この Mac の CA 公開鍵が設定と違います")
+	}
+	if strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" {
+		return errors.New("この Mac に直接ログインした端末から署名してください")
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return errors.New("確認用の端末がありません")
+	}
+	defer func() { _ = tty.Close() }()
+	if _, err := fmt.Fprintf(tty, "署名時の版: コード %s / 設定 %s\n", built, settings); err != nil {
+		return err
+	}
+	s.In, s.Out = tty, tty
+	s.Sign = cert.Keygen{Key: keyPath, Provider: "/usr/lib/ssh-keychain.dylib"}.Sign
+	return s.Grant(id, *minutes)
+}
