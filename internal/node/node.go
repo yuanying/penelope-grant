@@ -1,6 +1,173 @@
-// Package node is the boundary for direct (non-backend) node operations.
+// Package node manages one resident over the owner's direct SSH route.
 package node
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
 
-func Run(op string) error { return fmt.Errorf("%s はまだありません（準備中）", op) }
+	"github.com/yuanying/penelope-grant/internal/access"
+	"github.com/yuanying/penelope-grant/internal/config"
+	"github.com/yuanying/penelope-grant/internal/receipt"
+	"golang.org/x/crypto/ssh"
+)
+
+type Session struct {
+	Agent  config.Agent
+	CAs    []config.CA
+	Store  receipt.Store
+	Call   func(string, string, []byte) ([]byte, error)
+	In     io.Reader
+	Out    io.Writer
+	remote func(config.Target, request) error
+}
+
+type request struct {
+	Op, Agent, User, Admin, Target, Source string
+	CAs                                    []string
+	Key                                    string
+	Since                                  int64
+}
+
+func ValidArgs(args []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	switch args[0] {
+	case "deploy", "undeploy":
+		return len(args) == 2 && config.ValidName(args[1])
+	case "revoke":
+		if args[1] != "--all" {
+			return len(args) == 2 && access.ValidID(args[1]) && !strings.HasPrefix(args[1], "-")
+		}
+		for i, n := range args[2:] {
+			if !config.ValidName(n) || slices.Contains(args[2:2+i], n) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (s Session) Run(args []string) error {
+	if !ValidArgs(args) {
+		return errors.New("引数を確認してください")
+	}
+	if s.remote == nil {
+		s.remote = s.connect
+	}
+	req := request{Op: args[0], Agent: s.Agent.Name, User: s.Agent.User}
+	for _, ca := range s.CAs {
+		req.CAs = append(req.CAs, ca.PublicKey)
+	}
+	names := args[1:]
+	var records []receipt.Record
+	var result error
+	if args[0] == "revoke" {
+		if args[1] == "--all" {
+			req.Op = "all"
+			names = args[2:]
+			if len(names) == 0 {
+				for _, t := range s.Agent.Targets {
+					names = append(names, t.Name)
+				}
+			}
+			// Snapshot before contacting nodes. An unreadable receipt must not prevent an emergency stop.
+			records, result = s.Store.Open(s.Agent.Name)
+		} else {
+			var err error
+			names, records, err = s.lookup(args[1], &req)
+			if err != nil {
+				return fmt.Errorf("失効する鍵と対象を確認できません（revoke --all を検討）: %w", err)
+			}
+		}
+	}
+	closed := map[string]bool{}
+	for _, name := range names {
+		t, err := s.target(name)
+		if err == nil {
+			req.Admin, req.Target = t.Admin, t.Name
+			req.Source, _, _ = strings.Cut(t.Source, "/")
+			err = s.remote(t, req)
+		}
+		if args[0] != "revoke" {
+			return err
+		}
+		if err != nil {
+			_, printErr := fmt.Fprintf(s.Out, "%s: 閉じられない %q\n", name, err.Error())
+			result = errors.Join(result, printErr, fmt.Errorf("%s: %w", name, err))
+		} else {
+			_, printErr := fmt.Fprintf(s.Out, "%s: 閉じた\n", name)
+			result = errors.Join(result, printErr)
+			closed[name] = true
+		}
+	}
+	for _, r := range records {
+		if _, err := s.hosts(r); err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		if slices.ContainsFunc(r.Hosts, func(h access.Host) bool { return !closed[h.Name] }) {
+			continue
+		}
+		r.State = "closed"
+		result = errors.Join(result, s.Store.Save(r, false))
+	}
+	return result
+}
+
+func (s Session) target(name string) (config.Target, error) {
+	for _, t := range s.Agent.Targets {
+		if t.Name == name {
+			return t, nil
+		}
+	}
+	return config.Target{}, fmt.Errorf("未登録の対象: %q", name)
+}
+
+// Never turn a receipt, much less a backend response, into an SSH endpoint.
+func (s Session) hosts(r receipt.Record) ([]string, error) {
+	if len(r.Hosts) == 0 || len(r.Spec.Principals) != len(r.Hosts) || r.Spec.ID != s.Agent.Name+"/"+r.ID {
+		return nil, errors.New("控えの範囲が不正です")
+	}
+	var names []string
+	for i, h := range r.Hosts {
+		t, err := s.target(h.Name)
+		if err != nil || h.User != s.Agent.User || t.Address != h.Address || t.Port != h.Port || !slices.Equal(t.HostKeys, h.HostKeys) || r.Spec.Principals[i] != s.Agent.Name+":"+h.Name || slices.Contains(names, h.Name) {
+			return nil, fmt.Errorf("控えと対象の設定が違います: %q", h.Name)
+		}
+		names = append(names, h.Name)
+	}
+	return names, nil
+}
+
+func (s Session) lookup(id string, req *request) ([]string, []receipt.Record, error) {
+	r, err := s.Store.Read(s.Agent.Name, id)
+	if errors.Is(err, os.ErrNotExist) {
+		data, err := s.Call("show", id, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		shown, err := access.Show(data, s.Agent, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Key = shown.SSH.PublicKey
+		req.Since = shown.Created.Unix()
+		return shown.SSH.Targets, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := config.Key(r.Spec.PublicKey, ssh.KeyAlgoED25519); err != nil {
+		return nil, nil, err
+	}
+	req.Key = r.Spec.PublicKey
+	req.Since = r.Spec.From.Unix()
+	names, err := s.hosts(r)
+	return names, []receipt.Record{r}, err
+}

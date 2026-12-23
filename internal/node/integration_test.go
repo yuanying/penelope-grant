@@ -1,0 +1,243 @@
+//go:build nodeintegration
+
+package node
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yuanying/penelope-grant/internal/receipt"
+)
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// Only on a disposable runner prepared by test-node.sh. Never use a hardware CA.
+func TestRealNode(t *testing.T) {
+	dir := os.Getenv("NODE_TEST_DIR")
+	if dir == "" {
+		t.Fatal("run make test-node on a disposable runner")
+	}
+	run := func(argv ...string) string {
+		t.Helper()
+		data, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %s: %v", argv[0], data, err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	s, r := fixture(t)
+	target := &s.Agent.Targets[0]
+	target.Port = 2222
+	target.HostKeys = []string{run("ssh-keygen", "-y", "-f", dir+"/host")}
+	s.Agent.User = "testresident"
+	s.CAs[0].PublicKey = run("ssh-keygen", "-y", "-f", dir+"/ca")
+	r.Spec.PublicKey = run("ssh-keygen", "-y", "-f", dir+"/client")
+	r.Spec.CA = s.CAs[0].PublicKey
+	r.Hosts[0].User, r.Hosts[0].Port, r.Hosts[0].HostKeys = s.Agent.User, target.Port, target.HostKeys
+	if err := s.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	change := func(args ...string) error {
+		t.Helper()
+		s.In = strings.NewReader("alpha\n")
+		err := s.Run(args)
+		t.Log(s.Out.(*bytes.Buffer).String())
+		s.Out.(*bytes.Buffer).Reset()
+		return err
+	}
+	must := func(args ...string) {
+		t.Helper()
+		if err := change(args...); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	// A file under the expected name is not evidence of ownership.
+	sudoFile := "/etc/sudoers.d/penelope-grant-testresident"
+	run("sudo", "install", "-m", "440", "/dev/null", sudoFile)
+	if err := change("deploy", "alpha"); err == nil || !strings.Contains(err.Error(), "unmanaged file") {
+		t.Fatalf("failed to protect existing file: %v", err)
+	}
+	run("sudo", "rm", sudoFile)
+	// An SSH login that already worked is not evidence that new logins work.
+	// Remove only this test's admin key between preview and reload.
+	adminKey := "/home/keeper/.ssh/authorized_keys"
+	s.In = readerFunc(func(p []byte) (int, error) {
+		run("sudo", "mv", adminKey, adminKey+".bak")
+		return copy(p, "alpha\n"), nil
+	})
+	err := s.Run([]string{"deploy", "alpha"})
+	run("sudo", "mv", adminKey+".bak", adminKey)
+	if err == nil || !strings.Contains(err.Error(), "新しい SSH") || exec.Command("id", s.Agent.User).Run() == nil {
+		t.Fatalf("failed admin probe did not roll back: %v", err)
+	}
+	// Earlier Match wins. Refuse, undo account/files and keep the admin route.
+	conflict := "/etc/ssh/sshd_config.d/00-conflict.conf"
+	run("sudo", "install", "-m", "644", dir+"/conflict", conflict)
+	if change("deploy", "alpha") == nil {
+		t.Fatal("ignored earlier Match")
+	}
+	if exec.Command("id", s.Agent.User).Run() == nil {
+		t.Fatal("account survived rollback")
+	}
+	run("sudo", "rm", conflict)
+	must("deploy", "alpha")
+	must("deploy", "alpha")
+	sign := func(principal, valid string) {
+		run("ssh-keygen", "-q", "-s", dir+"/ca", "-I", "test", "-n", principal, "-V", valid, "-O", "clear", dir+"/client.pub")
+	}
+	ssh := func(user string, args ...string) *exec.Cmd {
+		return exec.Command("ssh", append([]string{"-F", "/dev/null", "-p", "2222", "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + dir + "/known", "-i", dir + "/client", "-l", user}, args...)...)
+	}
+	deny := func(user string) {
+		t.Helper()
+		out, err := ssh(user, target.Address, "true").CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte("Permission denied")) {
+			t.Fatalf("expected denial: %s %v", out, err)
+		}
+	}
+	sign("iris:beta", "-1m:+1h")
+	deny(s.Agent.User)
+	sign("iris:alpha", "-2h:-1h")
+	deny(s.Agent.User)
+	sign("iris:alpha", "-1m:+1h")
+	deny(target.Admin)
+	pidFile := "/run/testresident.pid"
+	cmd := ssh(s.Agent.User, target.Address, "sudo -n sh -c 'nohup sleep 600 </dev/null >/dev/null 2>&1 & echo $! > "+pidFile+"'")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("login: %s %v", out, err)
+	}
+	pid := run("sudo", "cat", pidFile)
+	run("sudo", "kill", "-0", pid)
+	// The control sockets are readiness signals, not timers for authentication.
+	open := func(socket string) *exec.Cmd {
+		t.Helper()
+		c := ssh(s.Agent.User, "-M", "-S", socket, "-N", target.Address)
+		c.Stderr = os.Stderr
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if _, err := os.Stat(socket); err == nil {
+				return c
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("master not ready")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	closed := func(c *exec.Cmd) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- c.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("SSH connection survived")
+			_ = c.Process.Kill()
+		}
+	}
+	mux, idle := open(dir+"/mux"), open(dir+"/idle")
+	if out, err := ssh(s.Agent.User, "-S", dir+"/mux", target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	must("revoke", r.ID)
+	closed(mux)
+	closed(idle)
+	if exec.Command("sudo", "kill", "-0", pid).Run() == nil {
+		t.Fatal("root nohup survived")
+	}
+	deny(s.Agent.User)
+	must("deploy", "alpha")
+	deny(s.Agent.User)
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/other")
+	run("mv", dir+"/other", dir+"/client")
+	run("mv", dir+"/other.pub", dir+"/client.pub")
+	sign("iris:alpha", "-1m:+1h")
+	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	// A second operator revokes an unrelated key at the same time as --all.
+	// Neither update may disappear, including after rotating the CA.
+	second := s
+	second.Out = new(bytes.Buffer)
+	second.Store = receipt.Store(t.TempDir() + "/records")
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/spare")
+	r.Spec.PublicKey = run("ssh-keygen", "-y", "-f", dir+"/spare")
+	if err := second.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- second.Run([]string{"revoke", r.ID}) }()
+	must("revoke", "--all")
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	deny(s.Agent.User)
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/fresh")
+	s.CAs[0].PublicKey = run("ssh-keygen", "-y", "-f", dir+"/fresh")
+	must("deploy", "alpha")
+	run("mv", dir+"/fresh", dir+"/ca")
+	run("mv", dir+"/fresh.pub", dir+"/ca.pub")
+	sign("iris:alpha", "-1m:+1h")
+	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	run("mv", dir+"/spare", dir+"/client")
+	run("mv", dir+"/spare.pub", dir+"/client.pub")
+	sign("iris:alpha", "-1m:+1h")
+	deny(s.Agent.User)
+
+	// A container-like process outside user.slice shares only the numeric UID.
+	uid := run("id", "-u", s.Agent.User)
+	run("sudo", "systemd-run", "--unit=shared-uid", "--slice=workloads.slice", "--property=Type=exec", "--uid="+uid, "/usr/bin/sleep", "120")
+	other := run("systemctl", "show", "-p", "MainPID", "--value", "shared-uid.service")
+	if other == "0" || run("sudo", "cat", "/proc/"+other+"/loginuid") == uid {
+		t.Fatal("invalid UID collision fixture")
+	}
+	if err := change("revoke", r.ID); err == nil || !strings.Contains(err.Error(), other) {
+		t.Errorf("unattributed process must prevent closure and be identified: %v", err)
+	}
+	if exec.Command("sudo", "kill", "-0", other).Run() != nil {
+		t.Error("killed an unrelated workload")
+	} else {
+		run("sudo", "systemctl", "stop", "shared-uid.service")
+	}
+
+	// Even when the deny list is unsafe to update, cut established connections.
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/last")
+	run("mv", dir+"/last", dir+"/client")
+	run("mv", dir+"/last.pub", dir+"/client.pub")
+	sign("iris:alpha", "-1m:+1h")
+	root := "/etc/ssh/penelope-grant/" + s.Agent.User
+	unsafe := open(dir + "/unsafe")
+	run("sudo", "chmod", "g+w", root)
+	err = change("revoke", "--all")
+	run("sudo", "chmod", "g-w", root)
+	if err == nil || !strings.Contains(err.Error(), root) {
+		t.Fatalf("expected unsafe directory: %v", err)
+	}
+	closed(unsafe)
+	// A fresh login proves --all did not write through the unsafe directory.
+	drift := open(dir + "/drift")
+	run("sudo", "cp", "-p", sudoFile, dir+"/saved-rule")
+	run("sudo", "truncate", "-s", "0", sudoFile)
+	err = change("revoke", "--all")
+	run("sudo", "cp", "-p", dir+"/saved-rule", sudoFile)
+	if err == nil || !strings.Contains(err.Error(), sudoFile) {
+		t.Fatalf("expected changed rule: %v", err)
+	}
+	closed(drift)
+	deny(s.Agent.User)
+	must("undeploy", "alpha")
+	if exec.Command("id", s.Agent.User).Run() == nil {
+		t.Fatal("account survived undeploy")
+	}
+}

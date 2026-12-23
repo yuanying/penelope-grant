@@ -27,6 +27,7 @@
           "name": "alpha",
           "address": "192.0.2.2",
           "port": 22,
+          "admin": "keeper",
           "host_keys": [
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g"
           ],
