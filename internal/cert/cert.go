@@ -41,7 +41,7 @@ func (k Keygen) Sign(s Spec) (string, error) {
 	if err := os.WriteFile(path+".pub", []byte(s.PublicKey+"\n"), 0600); err != nil {
 		return "", err
 	}
-	args := []string{"-q"}
+	var args []string
 	if k.Provider != "" {
 		args = append(args, "-w", k.Provider)
 	}
@@ -51,7 +51,16 @@ func (k Keygen) Sign(s Spec) (string, error) {
 		"-O", "clear", "-O", "permit-pty", "-O", "source-address="+s.Source, path+".pub")
 	cmd := exec.Command("/usr/bin/ssh-keygen", args...)
 	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK=")
-	if err := cmd.Run(); err != nil {
+	// Output captures a bounded stderr excerpt on command failure, without
+	// ever connecting the child's diagnostics directly to the terminal.
+	if _, err := cmd.Output(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			detail := strings.TrimSpace(string(exit.Stderr))
+			if detail != "" {
+				return "", fmt.Errorf("ssh-keygen: %w: %.512q", err, detail)
+			}
+		}
 		return "", fmt.Errorf("ssh-keygen: %w", err)
 	}
 	data, err := os.ReadFile(path + "-cert.pub")

@@ -23,7 +23,7 @@ func Expiry(rows, fingerprint string, now time.Time) string {
 		if len(f) < 6 || f[1] != fingerprint {
 			continue
 		}
-		for _, layout := range []string{"2006/1/2 15:04", "2006-01-02 15:04", "02.01.06, 15:04", "1/2/06, 3:04 PM", "1/2/2006, 3:04 PM"} {
+		for _, layout := range []string{"2006/1/2, 15:04", "2006/1/2 15:04", "2006-01-02 15:04", "02.01.06, 15:04", "1/2/06, 3:04 PM", "1/2/2006, 3:04 PM"} {
 			n := len(strings.Fields(layout))
 			date := strings.Join(f[len(f)-1-n:len(f)-1], " ")
 			until, err := time.ParseInLocation(layout, date, time.Local)

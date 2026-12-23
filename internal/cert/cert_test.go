@@ -44,8 +44,11 @@ func TestRejectEvenSignedExtraPermissions(t *testing.T) {
 }
 
 func TestWarnOnShortRemainingCALifetime(t *testing.T) {
-	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.Local)
-	rows := "p-256-ne SHA256:other bio demo demo 2027/12/01 00:00 YES\np-256-ne SHA256:here bio demo demo 2027/01/01 00:00 YES"
+	now := time.Date(2027, 12, 14, 21, 14, 0, 0, time.Local)
+	// Japanese sc_auth output includes a comma between the date and time.
+	rows := `Key Type Public Key Hash                                    Prot Label        Common Name  Email Address Valid To          Valid
+p-256-ne SHA256:other bio  demo-label demo-label               2028/12/23, 21:14 YES
+p-256-ne SHA256:here bio  demo-label demo-label               2027/12/23, 21:14 YES`
 	if got := cert.Expiry(rows, "SHA256:here", now); !strings.Contains(got, "警告") || !strings.Contains(got, "9 日") {
 		t.Fatal(got)
 	}

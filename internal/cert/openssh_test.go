@@ -14,6 +14,19 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestSigningFailureReportsBoundedTerminalSafeDiagnostic(t *testing.T) {
+	s, _ := sample(t)
+	// The missing key path is echoed in the real ssh-keygen diagnostic.
+	path := t.TempDir() + "/missing-ca\x1b[2J\n\u202e" + strings.Repeat("/subdir", 100) + "/end-marker"
+	_, err := (cert.Keygen{Key: path}).Sign(s)
+	if err == nil || !strings.Contains(err.Error(), "missing-ca") {
+		t.Fatalf("missing ssh-keygen diagnostic: %v", err)
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\r\n\u202e") || strings.Contains(err.Error(), "end-marker") {
+		t.Fatalf("unsafe or unbounded diagnostic: %q", err)
+	}
+}
+
 // Exercise the actual OpenSSH option and validity syntax without a hardware CA.
 func TestOpenSSHSignsExactlyReviewedScope(t *testing.T) {
 	s, _ := sample(t)
