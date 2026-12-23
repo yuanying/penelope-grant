@@ -1,0 +1,167 @@
+// Package access defines the version 1 penelope-access protocol.
+package access
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"net/url"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/yuanying/penelope-grant/internal/config"
+	"golang.org/x/crypto/ssh"
+)
+
+type Request struct {
+	Version  int            `json:"version"`
+	ID       string         `json:"id"`
+	Kind     string         `json:"kind"`
+	Agent    string         `json:"agent"`
+	Status   string         `json:"status"`
+	Created  time.Time      `json:"created_at"`
+	Expires  time.Time      `json:"expires_at"`
+	Minutes  int            `json:"duration_minutes"`
+	Reason   string         `json:"reason"`
+	Plan     jsontext.Value `json:"plan"`
+	Review   string         `json:"review"`
+	SSH      SSHRequest     `json:"ssh"`
+	Response jsontext.Value `json:"response,omitzero"`
+}
+
+type SSHRequest struct {
+	Targets   []string `json:"targets"`
+	PublicKey string   `json:"public_key"`
+}
+
+type Response struct {
+	Version  int       `json:"version"`
+	ID       string    `json:"id"`
+	Kind     string    `json:"kind"`
+	Decision string    `json:"decision"`
+	Reason   string    `json:"reason,omitempty"`
+	Before   time.Time `json:"valid_before,omitzero"`
+	Rules    []string  `json:"rules,omitempty"`
+	SSH      *SSHGrant `json:"ssh,omitempty"`
+}
+
+type SSHGrant struct {
+	Certificate string `json:"certificate"`
+	Hosts       []Host `json:"hosts"`
+}
+type Host struct {
+	Name     string   `json:"name"`
+	Address  string   `json:"address"`
+	Port     uint16   `json:"port"`
+	User     string   `json:"user"`
+	HostKeys []string `json:"host_keys"`
+}
+
+var (
+	idPattern     = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
+	targetPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
+	errInvalid    = errors.New("申請の形式・住人・種類が不正です")
+)
+
+func ValidID(id string) bool { return idPattern.MatchString(id) }
+
+func (r Request) validate(a config.Agent) error {
+	if r.Version != 1 || r.Kind != "ssh" || !slices.Contains(a.Kinds, r.Kind) || r.Agent != a.Name || !ValidID(r.ID) ||
+		!slices.Contains([]string{"pending", "denied", "granted", "withdrawn", "expired"}, r.Status) ||
+		r.Created.IsZero() || r.Expires.Sub(r.Created) != 24*time.Hour || r.Minutes < 10 || r.Minutes > 480 ||
+		strings.TrimSpace(r.Reason) == "" || utf8.RuneCountInString(r.Reason) > 2000 || r.Review != "done" && r.Review != "none" {
+		return errInvalid
+	}
+	if string(r.Plan) != "null" {
+		var plan string
+		if json.Unmarshal(r.Plan, &plan) != nil {
+			return errInvalid
+		}
+		u, err := url.Parse(plan)
+		if err != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" {
+			return errInvalid
+		}
+	}
+	if r.Status == "pending" && len(r.Response) > 0 && string(r.Response) != "null" {
+		return errInvalid
+	}
+	if len(r.SSH.Targets) < 1 || len(r.SSH.Targets) > 8 {
+		return errInvalid
+	}
+	for i, t := range r.SSH.Targets {
+		if !targetPattern.MatchString(t) || slices.Contains(r.SSH.Targets[:i], t) {
+			return errInvalid
+		}
+	}
+	_, err := config.Key(r.SSH.PublicKey, ssh.KeyAlgoED25519)
+	return err
+}
+
+func Pending(data []byte, a config.Agent, id string, now time.Time) (Request, error) {
+	var r Request
+	if json.Unmarshal(data, &r, json.RejectUnknownMembers(true)) != nil || r.ID != id {
+		return r, errInvalid
+	}
+	if err := r.validate(a); err != nil {
+		return r, err
+	}
+	if r.Status != "pending" || now.Before(r.Created) || !now.Before(r.Expires) {
+		return r, errors.New("申請が保留中でないか有効期間外です")
+	}
+	return r, nil
+}
+
+func List(data []byte, a config.Agent) ([]Request, error) {
+	var l struct {
+		Version  int       `json:"version"`
+		Requests []Request `json:"requests"`
+	}
+	if json.Unmarshal(data, &l, json.RejectUnknownMembers(true)) != nil || l.Version != 1 || l.Requests == nil || len(l.Requests) > 25 {
+		return nil, errInvalid
+	}
+	seen := map[string]bool{}
+	for _, r := range l.Requests {
+		if err := r.validate(a); err != nil {
+			return nil, err
+		}
+		if seen[r.ID] {
+			return nil, errInvalid
+		}
+		seen[r.ID] = true
+	}
+	return l.Requests, nil
+}
+
+// Only a successful respond returning this same request in the expected
+// state confirms delivery. A later show cannot establish who answered.
+func Confirmed(data []byte, r Request, want Response) bool {
+	var got Request
+	if json.Unmarshal(data, &got, json.RejectUnknownMembers(true)) != nil {
+		return false
+	}
+	if len(got.Response) > 0 && string(got.Response) != "null" {
+		var reply Response
+		if json.Unmarshal(got.Response, &reply, json.RejectUnknownMembers(true)) != nil || !reflect.DeepEqual(reply, want) {
+			return false
+		}
+	}
+	r.Status = want.Decision
+	got.Response, r.Response = nil, nil
+	return reflect.DeepEqual(got, r)
+}
+
+func (r Request) PlanText() string {
+	if bytes.Equal(r.Plan, []byte("null")) {
+		return "なし"
+	}
+	var plan string
+	if err := json.Unmarshal(r.Plan, &plan); err != nil {
+		return "不正"
+	}
+	return plan
+}
