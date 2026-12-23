@@ -115,18 +115,17 @@ func TestRealNode(t *testing.T) {
 	pid := run("sudo", "cat", pidFile)
 	run("sudo", "kill", "-0", pid)
 	// The control sockets are readiness signals, not timers for authentication.
-	var connections []*exec.Cmd
-	for _, socket := range []string{dir + "/mux", dir + "/idle"} {
+	open := func(socket string) *exec.Cmd {
+		t.Helper()
 		c := ssh(s.Agent.User, "-M", "-S", socket, "-N", target.Address)
 		c.Stderr = os.Stderr
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
-		connections = append(connections, c)
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			if _, err := os.Stat(socket); err == nil {
-				break
+				return c
 			}
 			if time.Now().After(deadline) {
 				t.Fatal("master not ready")
@@ -134,19 +133,24 @@ func TestRealNode(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	if out, err := ssh(s.Agent.User, "-S", dir+"/mux", target.Address, "true").CombinedOutput(); err != nil {
-		t.Fatal(string(out), err)
-	}
-	must("revoke", r.ID)
-	for _, c := range connections {
+	closed := func(c *exec.Cmd) {
+		t.Helper()
 		done := make(chan error, 1)
 		go func() { done <- c.Wait() }()
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			t.Fatal("SSH connection survived")
+			t.Error("SSH connection survived")
+			_ = c.Process.Kill()
 		}
 	}
+	mux, idle := open(dir+"/mux"), open(dir+"/idle")
+	if out, err := ssh(s.Agent.User, "-S", dir+"/mux", target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	must("revoke", r.ID)
+	closed(mux)
+	closed(idle)
 	if exec.Command("sudo", "kill", "-0", pid).Run() == nil {
 		t.Fatal("root nohup survived")
 	}
@@ -189,6 +193,48 @@ func TestRealNode(t *testing.T) {
 	run("mv", dir+"/spare", dir+"/client")
 	run("mv", dir+"/spare.pub", dir+"/client.pub")
 	sign("iris:alpha", "-1m:+1h")
+	deny(s.Agent.User)
+
+	// A container-like process outside user.slice shares only the numeric UID.
+	uid := run("id", "-u", s.Agent.User)
+	run("sudo", "systemd-run", "--unit=shared-uid", "--slice=workloads.slice", "--property=Type=exec", "--uid="+uid, "/usr/bin/sleep", "120")
+	other := run("systemctl", "show", "-p", "MainPID", "--value", "shared-uid.service")
+	if other == "0" || run("sudo", "cat", "/proc/"+other+"/loginuid") == uid {
+		t.Fatal("invalid UID collision fixture")
+	}
+	if err := change("revoke", r.ID); err == nil || !strings.Contains(err.Error(), other) {
+		t.Errorf("unattributed process must prevent closure and be identified: %v", err)
+	}
+	if exec.Command("sudo", "kill", "-0", other).Run() != nil {
+		t.Error("killed an unrelated workload")
+	} else {
+		run("sudo", "systemctl", "stop", "shared-uid.service")
+	}
+
+	// Even when the deny list is unsafe to update, cut established connections.
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/last")
+	run("mv", dir+"/last", dir+"/client")
+	run("mv", dir+"/last.pub", dir+"/client.pub")
+	sign("iris:alpha", "-1m:+1h")
+	root := "/etc/ssh/penelope-grant/" + s.Agent.User
+	unsafe := open(dir + "/unsafe")
+	run("sudo", "chmod", "g+w", root)
+	err = change("revoke", "--all")
+	run("sudo", "chmod", "g-w", root)
+	if err == nil || !strings.Contains(err.Error(), root) {
+		t.Fatalf("expected unsafe directory: %v", err)
+	}
+	closed(unsafe)
+	// A fresh login proves --all did not write through the unsafe directory.
+	drift := open(dir + "/drift")
+	run("sudo", "cp", "-p", sudoFile, dir+"/saved-rule")
+	run("sudo", "truncate", "-s", "0", sudoFile)
+	err = change("revoke", "--all")
+	run("sudo", "cp", "-p", dir+"/saved-rule", sudoFile)
+	if err == nil || !strings.Contains(err.Error(), sudoFile) {
+		t.Fatalf("expected changed rule: %v", err)
+	}
+	closed(drift)
 	deny(s.Agent.User)
 	must("undeploy", "alpha")
 	if exec.Command("id", s.Agent.User).Run() == nil {
