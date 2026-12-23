@@ -1,0 +1,144 @@
+//go:build nodeintegration
+
+package node
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Only on a disposable runner prepared by test-node.sh. Never use a hardware CA.
+func TestRealNode(t *testing.T) {
+	dir := os.Getenv("NODE_TEST_DIR")
+	if dir == "" {
+		t.Fatal("run make test-node on a disposable runner")
+	}
+	run := func(argv ...string) string {
+		t.Helper()
+		data, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %s: %v", argv[0], data, err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+	s, r := fixture(t)
+	target := &s.Agent.Targets[0]
+	target.Port = 2222
+	target.HostKeys = []string{run("ssh-keygen", "-y", "-f", dir+"/host")}
+	s.Agent.User = "testresident"
+	s.CAs[0].PublicKey = run("ssh-keygen", "-y", "-f", dir+"/ca")
+	r.Spec.PublicKey = run("ssh-keygen", "-y", "-f", dir+"/client")
+	r.Spec.CA = s.CAs[0].PublicKey
+	r.Hosts[0].User, r.Hosts[0].Port, r.Hosts[0].HostKeys = s.Agent.User, target.Port, target.HostKeys
+	if err := s.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	change := func(args ...string) error {
+		t.Helper()
+		s.In = strings.NewReader("alpha\n")
+		err := s.Run(args)
+		t.Log(s.Out.(*bytes.Buffer).String())
+		s.Out.(*bytes.Buffer).Reset()
+		return err
+	}
+	must := func(args ...string) {
+		t.Helper()
+		if err := change(args...); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	// Earlier Match wins. Refuse, undo account/files and keep the admin route.
+	conflict := "/etc/ssh/sshd_config.d/00-conflict.conf"
+	run("sudo", "install", "-m", "644", dir+"/conflict", conflict)
+	if change("deploy", "alpha") == nil {
+		t.Fatal("ignored earlier Match")
+	}
+	if exec.Command("id", s.Agent.User).Run() == nil {
+		t.Fatal("account survived rollback")
+	}
+	run("sudo", "rm", conflict)
+	must("deploy", "alpha")
+	must("deploy", "alpha")
+	sign := func(principal, valid string) {
+		run("ssh-keygen", "-q", "-s", dir+"/ca", "-I", "test", "-n", principal, "-V", valid, "-O", "clear", dir+"/client.pub")
+	}
+	ssh := func(user string, args ...string) *exec.Cmd {
+		return exec.Command("ssh", append([]string{"-F", "/dev/null", "-p", "2222", "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + dir + "/known", "-i", dir + "/client", "-l", user}, args...)...)
+	}
+	deny := func(user string) {
+		t.Helper()
+		out, err := ssh(user, target.Address, "true").CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte("Permission denied")) {
+			t.Fatalf("expected denial: %s %v", out, err)
+		}
+	}
+	sign("iris:beta", "-1m:+1h")
+	deny(s.Agent.User)
+	sign("iris:alpha", "-2h:-1h")
+	deny(s.Agent.User)
+	sign("iris:alpha", "-1m:+1h")
+	deny(target.Admin)
+	pidFile := "/run/testresident.pid"
+	cmd := ssh(s.Agent.User, target.Address, "sudo -n sh -c 'nohup sleep 600 </dev/null >/dev/null 2>&1 & echo $! > "+pidFile+"'")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("login: %s %v", out, err)
+	}
+	pid := run("sudo", "cat", pidFile)
+	run("sudo", "kill", "-0", pid)
+	// The control sockets are readiness signals, not timers for authentication.
+	var connections []*exec.Cmd
+	for _, socket := range []string{dir + "/mux", dir + "/idle"} {
+		c := ssh(s.Agent.User, "-M", "-S", socket, "-N", target.Address)
+		c.Stderr = os.Stderr
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		connections = append(connections, c)
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if _, err := os.Stat(socket); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("master not ready")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if out, err := ssh(s.Agent.User, "-S", dir+"/mux", target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	must("revoke", r.ID)
+	for _, c := range connections {
+		done := make(chan error, 1)
+		go func() { done <- c.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("SSH connection survived")
+		}
+	}
+	if exec.Command("sudo", "kill", "-0", pid).Run() == nil {
+		t.Fatal("root nohup survived")
+	}
+	deny(s.Agent.User)
+	must("deploy", "alpha")
+	deny(s.Agent.User)
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/other")
+	run("mv", dir+"/other", dir+"/client")
+	run("mv", dir+"/other.pub", dir+"/client.pub")
+	sign("iris:alpha", "-1m:+1h")
+	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	must("revoke", "--all")
+	deny(s.Agent.User)
+	must("undeploy", "alpha")
+	if exec.Command("id", s.Agent.User).Run() == nil {
+		t.Fatal("account survived undeploy")
+	}
+}

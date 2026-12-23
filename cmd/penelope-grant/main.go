@@ -39,7 +39,7 @@ func run(args []string) error {
 	label := flags.String("ca", "", "この Mac の CA ラベル（grant のみ）")
 	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID  (revoke, deploy は準備中)")
+		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 | undeploy 対象 | revoke ID | revoke --all [対象…]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -56,10 +56,7 @@ func run(args []string) error {
 	if built != code {
 		fmt.Println("コードの checkout（ビルド時と相違）", code)
 	}
-	nodeOp := op == "revoke" || op == "deploy"
-	if nodeOp && *dir == "" {
-		return node.Run(op)
-	}
+	nodeOp := node.ValidArgs(flags.Args())
 	validOp := nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
 	if *dir == "" || !validOp || op != "grant" && (*label != "" || *minutes != 0) {
 		flags.Usage()
@@ -87,9 +84,6 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if nodeOp {
-		return node.Run(op)
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -97,6 +91,21 @@ func run(args []string) error {
 	store := filepath.Join(home, ".local", "state", "penelope-grant")
 	client := access.Client{Agent: a, SSH: "/usr/bin/ssh"}
 	s := grant.Session{Agent: a, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: receipt.Store(store)}
+	if nodeOp {
+		n := node.Session{Agent: a, CAs: cfg.CAs, Call: s.Call, Store: s.Store, Out: os.Stdout}
+		if op != "revoke" {
+			if !built.Clean() || !settings.Matches(data) {
+				return errors.New("配布には確認済みのコードと設定の版が必要です")
+			}
+			tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+			if err != nil {
+				return errors.New("確認用の端末がありません")
+			}
+			defer func() { _ = tty.Close() }()
+			n.In, n.Out = tty, tty
+		}
+		return n.Run(flags.Args())
+	}
 	switch op {
 	case "list":
 		return s.List()

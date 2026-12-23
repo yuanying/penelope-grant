@@ -35,6 +35,7 @@ type Agent struct {
 type Target struct {
 	Name     string   `json:"name"`
 	Address  string   `json:"address"`
+	Admin    string   `json:"admin"`
 	Port     uint16   `json:"port"`
 	HostKeys []string `json:"host_keys"`
 	Group    string   `json:"group"`
@@ -76,6 +77,8 @@ func line(s string) bool {
 	return strings.TrimSpace(s) != "" && strings.IndexFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) == -1
 }
 
+func ValidName(s string) bool { return name.MatchString(s) }
+
 func (c Config) Validate() error {
 	if len(c.CAs) == 0 || len(c.Agents) == 0 {
 		return errors.New("cas と agents は必須です")
@@ -100,6 +103,14 @@ func (c Config) Validate() error {
 		for _, word := range a.Kubectl {
 			if !argument.MatchString(word) {
 				return errors.New("kubectl の引数が不正です")
+			}
+		}
+		if slices.ContainsFunc(c.Agents, func(other Agent) bool { return other.User == login }) {
+			return errors.New("申請先の管理ユーザーと専用ユーザーは分けてください")
+		}
+		for _, t := range a.Targets {
+			if !user.MatchString(t.Admin) || slices.ContainsFunc(c.Agents, func(other Agent) bool { return other.User == t.Admin }) {
+				return errors.New("対象の admin が不正または専用ユーザーと同じです")
 			}
 		}
 		if err := validateTargets(a.Targets); err != nil {

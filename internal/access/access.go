@@ -102,12 +102,21 @@ func (r Request) validate(a config.Agent) error {
 	return err
 }
 
-func Pending(data []byte, a config.Agent, id string, now time.Time) (Request, error) {
+// Show also accepts historical requests for revocation.
+func Show(data []byte, a config.Agent, id string) (Request, error) {
 	var r Request
 	if json.Unmarshal(data, &r, json.RejectUnknownMembers(true)) != nil || r.ID != id {
 		return r, errInvalid
 	}
 	if err := r.validate(a); err != nil {
+		return r, err
+	}
+	return r, nil
+}
+
+func Pending(data []byte, a config.Agent, id string, now time.Time) (Request, error) {
+	r, err := Show(data, a, id)
+	if err != nil {
 		return r, err
 	}
 	if r.Status != "pending" || now.Before(r.Created) || !now.Before(r.Expires) {

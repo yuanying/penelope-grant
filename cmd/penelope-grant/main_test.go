@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-func TestUnavailableNodeOperationsNeverClaimSuccess(t *testing.T) {
-	for _, op := range []string{"revoke", "deploy"} {
-		if err := run([]string{op}); err == nil || !strings.Contains(err.Error(), "準備中") {
-			t.Errorf("%s: %v", op, err)
+func TestRejectAmbiguousNodeOperationsBeforeReadingConfig(t *testing.T) {
+	for _, args := range []string{"deploy", "deploy alpha beta", "undeploy --all", "revoke", "revoke req-7 alpha"} {
+		if err := run(append([]string{"--config", "missing"}, strings.Fields(args)...)); err == nil || !strings.Contains(err.Error(), "引数") {
+			t.Errorf("%s: %v", args, err)
 		}
 	}
 }

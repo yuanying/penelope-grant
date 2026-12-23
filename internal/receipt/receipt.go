@@ -45,6 +45,14 @@ func read(path string) (Record, error) {
 }
 
 func (s Store) Uncertain() ([]Record, error) {
+	return s.records(func(r Record) bool { return r.State == "uncertain" })
+}
+
+func (s Store) Open(agent string) ([]Record, error) {
+	return s.records(func(r Record) bool { return r.Agent == agent && r.State != "closed" })
+}
+
+func (s Store) records(include func(Record) bool) ([]Record, error) {
 	entries, err := os.ReadDir(string(s))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -61,7 +69,7 @@ func (s Store) Uncertain() ([]Record, error) {
 		if err != nil {
 			return records, err
 		}
-		if r.State == "uncertain" {
+		if include(r) {
 			records = append(records, r)
 		}
 	}

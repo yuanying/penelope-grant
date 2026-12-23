@@ -18,6 +18,9 @@ func TestRejectUnsafeConfig(t *testing.T) {
 	for name, pair := range map[string][2]string{
 		"unknown field":      {`"port": 22`, `"port": 22,"other": 1`},
 		"ambiguous field":    {`"port": 22`, `"port":22,"port":2222`},
+		"missing admin":      {`"admin": "keeper",`, ""},
+		"admin injection":    {`"keeper"`, `"a;true"`},
+		"resident is admin":  {`"keeper"`, `"operator"`},
 		"missing source":     {`"source": "192.0.2.1/32",`, ""},
 		"shell syntax":       {`"k3s"`, `"k3s;true"`},
 		"root":               {`"operator"`, `"root"`},
