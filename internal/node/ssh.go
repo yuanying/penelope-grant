@@ -21,6 +21,9 @@ import (
 //go:embed remote.py
 var script string
 
+//go:embed issuer.py
+var issuer string
+
 //go:embed notify.py
 var notifier string
 
@@ -106,7 +109,7 @@ func (s Session) exchange(t config.Target, req request, in io.Writer, out io.Rea
 		if err := json.Unmarshal(scanner.Bytes(), &msg, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		if msg.Event == "webhook" && req.Op == "deploy" && next == "probe" && s.ReadWebhook != nil {
+		if msg.Event == "webhook" && req.Kube == nil && req.Op == "deploy" && next == "probe" && s.ReadWebhook != nil {
 			secret, err := s.ReadWebhook()
 			if err != nil || send(string(secret)) != nil {
 				return errors.New("通知用 URL を渡せません")

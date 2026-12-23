@@ -14,7 +14,28 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+const IssuerUser = "penelope-issuer"
+
+type Kube struct {
+	Cluster      string       `json:"cluster"`
+	ControlPlane []string     `json:"control_plane"`
+	Namespace    string       `json:"namespace"`
+	Server       string       `json:"server"`
+	Port         uint16       `json:"port"`
+	Permissions  []Permission `json:"permissions"`
+}
+
+type Permission struct {
+	Agent       string `json:"agent"`
+	Name        string `json:"name"`
+	Secret      string `json:"secret"`
+	Context     string `json:"context"`
+	Description string `json:"description"`
+	AfterClose  string `json:"after_close"`
+}
+
 type Config struct {
+	Kube   *Kube   `json:"kube,omitempty"`
 	CAs    []CA    `json:"cas"`
 	Agents []Agent `json:"agents"`
 }
@@ -92,12 +113,12 @@ func (c Config) Validate() error {
 	}
 	names, users := map[string]bool{}, map[string]bool{}
 	for i, a := range c.Agents {
-		if !name.MatchString(a.Name) || names[a.Name] || !user.MatchString(a.User) || users[a.User] || slices.Contains([]string{"root", "ubuntu", "yuanying"}, a.User) {
+		if a.Name == "kube-issuer" || a.Name == IssuerUser || a.User == IssuerUser || !name.MatchString(a.Name) || names[a.Name] || !user.MatchString(a.User) || users[a.User] || slices.Contains([]string{"root", "ubuntu", "yuanying"}, a.User) {
 			return fmt.Errorf("agents[%d]: 住人名か専用ユーザーが不正または重複", i)
 		}
 		names[a.Name], users[a.User] = true, true
 		login, addr, _ := strings.Cut(a.Destination, "@")
-		if !user.MatchString(login) || !ip(addr) || !name.MatchString(a.Namespace) || !name.MatchString(a.Pod) || !slices.Contains(a.Kubectl, "kubectl") || !slices.Equal(a.Kinds, []string{"ssh"}) || len(a.Targets) == 0 {
+		if login == IssuerUser || !user.MatchString(login) || !ip(addr) || !name.MatchString(a.Namespace) || !name.MatchString(a.Pod) || !slices.Contains(a.Kubectl, "kubectl") || !slices.Equal(a.Kinds, []string{"ssh"}) || len(a.Targets) == 0 {
 			return fmt.Errorf("agents[%d]: 取り寄せ先・種類・対象を確認してください", i)
 		}
 		for _, word := range a.Kubectl {
@@ -109,13 +130,50 @@ func (c Config) Validate() error {
 			return errors.New("申請先の管理ユーザーと専用ユーザーは分けてください")
 		}
 		for _, t := range a.Targets {
-			if !user.MatchString(t.Admin) || slices.ContainsFunc(c.Agents, func(other Agent) bool { return other.User == t.Admin }) {
+			if t.Admin == IssuerUser || !user.MatchString(t.Admin) || slices.ContainsFunc(c.Agents, func(other Agent) bool { return other.User == t.Admin }) {
 				return errors.New("対象の admin が不正または専用ユーザーと同じです")
 			}
 		}
 		if err := validateTargets(a.Targets); err != nil {
 			return fmt.Errorf("agents[%d]: %w", i, err)
 		}
+	}
+	if c.Kube != nil {
+		return c.Kube.validate(c.Agents, names)
+	}
+	return nil
+}
+
+// Reuse reviewed SSH routes. A control plane name must mean the same
+// endpoint for every resident, including during emergency revocation.
+func (k Kube) validate(agents []Agent, names map[string]bool) error {
+	if !ValidName(k.Cluster) || !ValidName(k.Namespace) || !ip(k.Server) || k.Port == 0 || len(k.ControlPlane) == 0 || len(k.Permissions) == 0 {
+		return errors.New("kube: クラスタ・API・対象・権限を確認してください")
+	}
+	for i, n := range k.ControlPlane {
+		var route Target
+		for _, a := range agents {
+			for _, t := range a.Targets {
+				if t.Name != n {
+					continue
+				}
+				if route.Name != "" && (route.Address != t.Address || route.Port != t.Port || route.Admin != t.Admin || !slices.Equal(route.HostKeys, t.HostKeys)) {
+					return fmt.Errorf("kube: control plane の接続先が一致しません: %q", n)
+				}
+				route = t
+			}
+		}
+		if route.Name == "" || slices.Contains(k.ControlPlane[:i], n) {
+			return fmt.Errorf("kube: control plane が未登録または重複: %q", n)
+		}
+	}
+	seen := map[string]bool{}
+	for i, p := range k.Permissions {
+		sa := p.Agent + "-" + p.Name
+		if !names[p.Agent] || !ValidName(p.Name) || len(p.Name) > 40 || seen[sa] || sa == "issuer-token" || !ValidName(p.Secret) || !ValidName(p.Context) || !line(p.Description) || !line(p.AfterClose) {
+			return fmt.Errorf("kube.permissions[%d]: 権限が不正または身元が重複", i)
+		}
+		seen[sa] = true
 	}
 	return nil
 }
@@ -150,6 +208,22 @@ func validateTargets(targets []Target) error {
 		}
 	}
 	return nil
+}
+
+// ControlPlanes follows the configured order, independent of --agent.
+func (c Config) ControlPlanes() []Target {
+	var routes []Target
+	if c.Kube != nil {
+		for _, n := range c.Kube.ControlPlane {
+			for _, a := range c.Agents {
+				if i := slices.IndexFunc(a.Targets, func(t Target) bool { return t.Name == n }); i >= 0 {
+					routes = append(routes, a.Targets[i])
+					break
+				}
+			}
+		}
+	}
+	return routes
 }
 
 func (c Config) Select(agent string) (Agent, error) {

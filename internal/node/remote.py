@@ -282,6 +282,17 @@ class Node:
             'RevokedKeys': str(self.revoked), 'DisableForwarding': 'yes',
             'PermitTunnel': 'no', 'PermitUserRC': 'no',
         }
+        self.issuer = req.get('Kube') is not None
+        self.shell = '/bin/bash'
+        if self.issuer:
+            self.settings['PermitTTY'] = 'no'
+            self.program = self.root / 'issuer'
+            self.shell = str(self.program)
+            self.config = self.root / 'kube.json'
+            self.credential = self.root / 'credential'
+            for path in (*self.notify_modes, self.sudo):
+                del self.modes[path]
+            self.modes.update({self.program: 0o755, self.config: 0o644})
         self.old = {}
         self.uid = None
 
@@ -321,6 +332,13 @@ class Node:
         for path in self.modes:
             if path not in self.old:
                 require(not os.path.lexists(path), f'unmanaged file: {path}')
+        if self.issuer:
+            require(not os.path.lexists(self.sudo), 'unexpected issuer sudo rule')
+            if os.path.lexists(self.credential):
+                st = self.credential.lstat()
+                require(self.uid and stat.S_ISREG(st.st_mode) and st.st_uid == self.uid
+                        and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o400
+                        and st.st_size <= 16384, 'unsafe issuer credential')
         if self.unit in self.old:
             read(self.queue, 0o600)
         else:
@@ -334,14 +352,14 @@ class Node:
         p = account(self.user)
         require(p and p.pw_uid == uid and uid >= 20000 and p.pw_dir == str(self.home)
                 and p.pw_gecos == 'penelope-grant-' + self.user
-                and p.pw_shell == '/bin/bash', 'account changed')
+                and p.pw_shell == self.shell, 'account changed')
         require(all(other.pw_name == self.user or
                     (other.pw_uid != uid and Path(other.pw_dir).resolve() != self.home)
                     for other in pwd.getpwall()), 'UID/HOME collision')
 
     def create(self, uid):
         run('useradd', '-M', '-N', '-g', 'nogroup', '-u', str(uid), '-d', str(self.home),
-            '-s', '/bin/bash', '-c', 'penelope-grant-' + self.user,
+            '-s', self.shell, '-c', 'penelope-grant-' + self.user,
             '-K', 'SUB_UID_COUNT=0', '-K', 'SUB_GID_COUNT=0', self.user)
 
     def metadata(self, files, uid):
@@ -357,6 +375,8 @@ class Node:
             opts = run('sshd', '-T', '-C', f"user={user},host=x,addr={self.req['Source']}")
             effective = dict(line.split(' ', 1) for line in opts.splitlines() if ' ' in line)
             if active and user == self.user:
+                if self.issuer:
+                    require(effective.get('forcecommand') == 'none', 'unexpected ForceCommand')
                 for key, want in (self.settings | {'UsePAM': 'yes', 'PubkeyAuthentication': 'yes'}).items():
                     require(effective.get(key.lower()) == want, f'{key} not effective for {user}')
             else:
@@ -442,6 +462,18 @@ class Node:
             require(all(Path(p.pw_dir).resolve() != self.home for p in users), 'HOME collision')
             uid = available_uid()
         drop = f'Match User {self.user}\n' + ''.join(f'  {k} {v}\n' for k, v in self.settings.items())
+        files = {
+            self.ca: (''.join(k + '\n' for k in self.req['CAs'])).encode(),
+            self.principals: (self.principal + '\n').encode(),
+            self.drop: drop.encode(), self.revoked: self.old.get(self.revoked, b''),
+        }
+        if self.issuer:
+            kube = self.req['Kube']
+            settings = {k: kube[k] for k in ('namespace', 'server', 'port')}
+            settings['permissions'] = [dict(agent=p['agent'], name=p['name']) for p in kube['permissions']]
+            files[self.program] = self.req['Issuer'].encode()
+            files[self.config] = json.dumps(settings, sort_keys=True, indent=2).encode()
+            return uid, files
         unit = f'''[Unit]
 Description=SSH access notifications for {self.user}
 After=systemd-journald.service
@@ -464,17 +496,25 @@ WantedBy=multi-user.target
         return uid, {
             self.notifier: self.req['Notifier'].encode(), self.unit: unit.encode(),
             self.hook: self.old.get(self.hook),
-            self.ca: (''.join(k + '\n' for k in self.req['CAs'])).encode(),
-            self.principals: (self.principal + '\n').encode(),
             self.sudo: f'{self.user} ALL=(ALL:ALL) NOPASSWD: ALL\n'.encode(),
-            self.drop: drop.encode(), self.revoked: self.old.get(self.revoked, b''),
+            **files,
         }
+
+    def restore_credential(self, value):
+        fd = os.open(self.credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(value)
+            f.flush()
+            os.fsync(f.fileno())
+            os.fchown(f.fileno(), self.uid, -1)
 
     def change(self):
         self.inspect()
         uid, files = self.desired()
-        need_hook = uid and (self.hook not in self.old or self.req['Rotate'])
+        need_hook = not self.issuer and uid and (self.hook not in self.old or self.req['Rotate'])
         plan = []
+        if self.issuer and not uid and self.credential.exists():
+            plan.append('- ' + str(self.credential) + ' (非表示)')
         if uid != self.uid:
             action = '+' if uid else '- after terminating sessions:'
             plan.append(f'{action} {self.user} uid={uid or self.uid} HOME={self.home}')
@@ -485,7 +525,7 @@ WantedBy=multi-user.target
                 continue
             if path != self.state and self.old.get(path) != files.get(path):
                 plan.append(str(path))
-                if path == self.notifier:
+                if path == self.notifier or (self.issuer and path == self.program):
                     continue
                 plan.extend('- ' + line for line in self.old.get(path, b'').decode().splitlines())
                 plan.extend('+ ' + line for line in files.get(path, b'').decode().splitlines())
@@ -516,6 +556,9 @@ WantedBy=multi-user.target
                 drain(self.user, self.uid)
                 if self.unit in self.old:
                     self.stop_notifications()
+                if self.issuer and self.credential.exists():
+                    undo.callback(self.restore_credential, self.credential.read_bytes())
+                    self.credential.unlink()
                 run('userdel', self.user)
                 undo.callback(self.create, self.uid)
             files[self.state] = self.metadata(files, uid)
@@ -537,13 +580,13 @@ WantedBy=multi-user.target
                 undo.callback(run, 'userdel', self.user)
                 self.check_user(uid)
             parsed = run('visudo', '-c')
-            if uid:
+            if uid and not self.issuer:
                 require(str(self.sudo) + ':' in parsed, 'sudoers.d not included')
             self.verify(bool(uid))
             run('systemctl', 'reload', 'ssh.service')
             send('probe')
             expect('commit')
-            if uid:
+            if uid and not self.issuer:
                 if self.unit not in self.old:
                     # Anchor before publishing trust, even if service startup
                     # or a reboot delays the first read of the journal.
@@ -554,6 +597,7 @@ WantedBy=multi-user.target
                     replace(self.queue, initial, 0o600)
                     undo.callback(self.stop_notifications)
                 self.start_notifications()
+            if uid:
                 if publish:
                     replace(self.ca, files[self.ca], self.modes[self.ca])
             else:
