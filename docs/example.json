@@ -1,0 +1,43 @@
+{
+  "cas": [
+    {
+      "label": "demo",
+      "public_key": "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfUAAAAIc3NoOmRlbW8="
+    }
+  ],
+  "agents": [
+    {
+      "name": "iris",
+      "user": "operator",
+      "destination": "admin@192.0.2.1",
+      "kubectl": [
+        "sudo",
+        "-n",
+        "k3s",
+        "kubectl",
+        "--context=default"
+      ],
+      "namespace": "lab",
+      "pod": "helper-0",
+      "kinds": [
+        "ssh"
+      ],
+      "targets": [
+        {
+          "name": "alpha",
+          "address": "192.0.2.2",
+          "port": 22,
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g"
+          ],
+          "group": "workers",
+          "source": "192.0.2.1/32",
+          "warning": "他の機械の管理権限にも届く。",
+          "rules": [
+            "終わったら知らせる。"
+          ]
+        }
+      ]
+    }
+  ]
+}

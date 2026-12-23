@@ -1,0 +1,55 @@
+package access_test
+
+import (
+	"github.com/yuanying/penelope-grant/internal/access"
+	"github.com/yuanying/penelope-grant/internal/config"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPendingBindsRequestToLookupAndClock(t *testing.T) {
+	data, err := os.ReadFile("testdata/request.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 23, 7, 0, 0, 0, time.UTC)
+	a := config.Agent{Name: "iris", Kinds: []string{"ssh"}}
+	if _, err := access.Pending(data, a, "req-7", now); err != nil {
+		t.Fatal(err)
+	}
+	for from, to := range map[string]string{
+		`"version": 1`: `"version": 2`, "req-7": "req-8", "iris": "jade", `"kind": "ssh"`: `"kind": "exec"`,
+		"pending": "withdrawn", "120": "481", "ssh-ed25519 ": "no-pty ssh-ed25519 ", `"alpha"`: `"alpha","alpha"`, `"plan": null,`: "", "none": "unknown",
+		"24T06": "25T06",
+	} {
+		if _, err := access.Pending([]byte(strings.Replace(string(data), from, to, 1)), a, "req-7", now); err == nil {
+			t.Errorf("accepted %q", to)
+		}
+	}
+	if _, err := access.Pending(data, a, "req-7", now.Add(23*time.Hour)); err == nil {
+		t.Error("expired")
+	}
+}
+
+func TestSSHTransportDisablesForwardingAndReportsConflict(t *testing.T) {
+	script := t.TempDir() + "/ssh"
+	err := os.WriteFile(script, []byte(`#!/bin/sh
+case "$*" in
+ *"-a "*"StrictHostKeyChecking=yes "*"admin@192.0.2.1 sudo -n kubectl -n lab exec -i helper-0 -c backend -- penelope-access respond req-7") ;;
+ *) exit 1;;
+esac
+read -r body || :
+[ "$body" = '{}' ] || exit 2
+echo 'conflict' >&2
+exit 4
+`), 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := access.Client{SSH: script, Agent: config.Agent{Destination: "admin@192.0.2.1", Kubectl: []string{"sudo", "-n", "kubectl"}, Namespace: "lab", Pod: "helper-0"}}
+	if _, err := c.Call("respond", "req-7", []byte("{}")); access.Code(err) != 4 {
+		t.Fatalf("want conflict, got %v", err)
+	}
+}
