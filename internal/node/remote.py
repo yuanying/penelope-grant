@@ -79,6 +79,30 @@ def replace(path, data, mode):
         os.close(fd)
 
 
+def key_lines(path, mode):
+    data = read(path, mode)
+    if not data:
+        return []
+    lines = data[:-1].split(b'\n')
+    require(data.endswith(b'\n') and all(re.fullmatch(
+        rb'(?:ssh-ed25519|sk-ecdsa-sha2-nistp256@openssh.com) [A-Za-z0-9+/]+=*', line)
+        for line in lines), f'invalid key list: {path}')
+    # OpenSSH skips lines it cannot parse. Check the count, not just its exit.
+    checked = subprocess.run(['ssh-keygen', '-l', '-f', '-'], input=data,
+                             capture_output=True, timeout=30)
+    require(checked.returncode == 0 and len(checked.stdout.splitlines()) == len(lines),
+            f'invalid public key: {path}')
+    return lines
+
+
+@contextlib.contextmanager
+def attempt(errors, step):
+    try:
+        yield
+    except Exception as err:
+        errors.append(f'{step}: {err}')
+
+
 def account(user):
     try:
         return pwd.getpwnam(user)
@@ -95,11 +119,31 @@ def sessions(uid):
     return False
 
 
+def process_ids(proc):
+    status = (proc / 'status').read_bytes()
+    ids = re.search(rb'^Uid:\s+(.+)$', status, re.M)[1].split()
+    return {int(value) for value in ids}, b'\nState:\tZ' in status
+
+
+def available_uid():
+    used = {p.pw_uid for p in pwd.getpwall()}
+    for proc in Path('/proc').iterdir():
+        if proc.name.isdecimal():
+            with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                used.update(process_ids(proc)[0])
+    # Stay below systemd's dynamically allocated ranges, away from the
+    # usual first few local accounts and common container defaults.
+    for uid in range(59999, 58999, -1):
+        if uid not in used:
+            return uid
+    raise RuntimeError('no free UID')
+
+
 def processes(user, uid, sockets, kill):
-    # Include the privileged monitor and the no-channel case (no logind
-    # session). Do not trust a process title alone when sending a signal.
-    title = re.compile(rb'^sshd(?:-session|-auth)?: ' + user.encode() + rb'(?:@| |\x00)')
-    found = False
+    # An SSH transport without a channel may never have opened a PAM
+    # session. Only the authenticated child gets the user@... title.
+    title = re.compile(rb'^sshd(?:-session)?: ' + user.encode() + rb'(@| \[priv\])')
+    remaining = set()
     for proc in Path('/proc').iterdir():
         if not proc.name.isdecimal():
             continue
@@ -107,19 +151,27 @@ def processes(user, uid, sockets, kill):
             with contextlib.ExitStack() as stack:
                 fd = os.pidfd_open(int(proc.name))
                 stack.callback(os.close, fd)
-                status = (proc / 'status').read_bytes()
-                if b'\nState:\tZ' in status:
+                ids, zombie = process_ids(proc)
+                if zombie:
                     continue
-                ids = re.search(rb'^Uid:\s+(.+)$', status, re.M)[1].split()
-                owner = str(uid).encode() in ids or int((proc / 'loginuid').read_text()) == uid
-                if not owner:
-                    if not title.match((proc / 'cmdline').read_bytes()):
+                login = int((proc / 'loginuid').read_text()) == uid
+                ssh = None
+                if not login:
+                    match = title.match((proc / 'cmdline').read_bytes())
+                    if match:
+                        exe = proc / 'exe'
+                        for path in ('/usr/sbin/sshd', '/usr/lib/openssh/sshd-session'):
+                            if os.path.exists(path) and os.path.samefile(exe, path):
+                                ssh = match[1]
+                                break
+                    if uid not in ids and not ssh:
                         continue
-                    exe = os.readlink(proc / 'exe').removesuffix(' (deleted)')
-                    if exe not in ('/usr/sbin/sshd', '/usr/lib/openssh/sshd-session',
-                                   '/usr/lib/openssh/sshd-auth'):
-                        continue
-                found = True
+                remaining.add(proc.name)
+                # Numeric UID alone may belong to a container. A privileged
+                # monitor also exists before authentication; track its sockets
+                # but let it exit with the authenticated child.
+                if not login and not ssh:
+                    continue
                 for link in (proc / 'fd').iterdir():
                     try:
                         match = re.fullmatch(r'socket:\[(\d+)\]', os.readlink(link))
@@ -127,20 +179,16 @@ def processes(user, uid, sockets, kill):
                         continue
                     if match:
                         sockets.add(match[1])
-                if kill:
-                    # A standalone system service running as this UID is for
-                    # the operator to review, not a login session to kill.
-                    # Keep counting it: we cannot certify a clean shutdown.
+                if kill and (login or ssh == b'@'):
                     groups = (proc / 'cgroup').read_text()
                     service = re.search(r'/system\.slice/([^/\n]+\.service)(?:/|$)', groups, re.M)
                     if not service or service[1] in ('ssh.service', 'sshd.service'):
                         signal.pidfd_send_signal(fd, signal.SIGKILL)
         except (ProcessLookupError, FileNotFoundError):
-            # Vanishing processes are normal; a missing /proc facility isn't.
             if proc.exists() and (proc / 'status').exists():
-                require((proc / 'loginuid').exists(), 'loginuid unavailable')
-                found = True
-    return found
+                # Missing loginuid is not evidence that a process is ours.
+                remaining.add(proc.name)
+    return remaining
 
 
 def tcp_alive(sockets):
@@ -175,7 +223,7 @@ def drain(user, uid):
         else:
             clean = False
         time.sleep(0.2)
-    raise RuntimeError('session, process or TCP connection remains')
+    raise RuntimeError(f'session, process or TCP connection remains; PID: {sorted(busy)}')
 
 
 def report(since):
@@ -218,7 +266,6 @@ class Node:
         }
         self.old = {}
         self.uid = None
-        self.inspect()
 
     def inspect(self):
         for d in (SSH, DROP, SUDO, self.home.parent):
@@ -232,13 +279,21 @@ class Node:
             require(meta['principal'] == self.principal, 'principal mismatch')
             self.uid = meta['uid']
             self.old[self.state] = data
+            # The deny list is append-only mutable data, not a deployment
+            # artifact. Its atomic replacement must not depend on a second
+            # successful write to state.json.
+            lines = key_lines(self.revoked, self.modes[self.revoked])
+            self.old[self.revoked] = b''.join(line + b'\n' for line in lines)
+            errors = []
             for path, mode in self.modes.items():
-                if path == self.state or (not self.uid and path != self.revoked):
+                if path in (self.state, self.revoked) or not self.uid:
                     continue
-                content = read(path, mode)
-                require(hashlib.sha256(content).hexdigest() == meta['files'][str(path)],
-                        f'changed outside deploy: {path}')
-                self.old[path] = content
+                with attempt(errors, str(path)):
+                    content = read(path, mode)
+                    require(hashlib.sha256(content).hexdigest() == meta['files'][str(path)],
+                            'changed outside deploy')
+                    self.old[path] = content
+            require(not errors, '; '.join(errors))
             if self.uid:
                 require(directory(self.home) == meta['home'], 'HOME has changed')
                 self.check_user(self.uid)
@@ -265,7 +320,7 @@ class Node:
 
     def metadata(self, files, uid):
         hashes = {str(p): hashlib.sha256(data).hexdigest() for p, data in files.items()
-                  if p != self.state}
+                  if p not in (self.state, self.revoked)}
         return json.dumps(dict(principal=self.principal, uid=uid, files=hashes,
                                home=directory(self.home) if uid else None), sort_keys=True).encode()
 
@@ -286,27 +341,50 @@ class Node:
                         f'unexpected CA trust: {user}')
                 require(str(self.root) + '/' not in opts, f'leaked settings: {user}')
 
-    def revoke(self):
-        require(self.uid, 'not deployed')
-        if self.req['Op'] == 'all':
-            # The node may still trust a CA missing from this Mac's checkout.
-            keys = self.old[self.ca].decode().splitlines() + self.req['CAs']
-        else:
-            keys = [self.req['Key']]
-        current = self.old[self.revoked]
-        for key in keys:
-            require(key and '\n' not in key, 'invalid key')
-            if key.encode() not in current.splitlines():
-                current += key.encode() + b'\n'
-        updated = self.old | {self.revoked: current}
-        replace(self.revoked, current, self.modes[self.revoked])
-        replace(self.state, self.metadata(updated, self.uid), self.modes[self.state])
-        # Never roll back a revocation, even if subsequent verification fails.
+    def append_revocations(self, errors):
         try:
-            drain(self.user, self.uid)
+            for path in (SSH, BASE, self.root):
+                directory(path)
+            lines = key_lines(self.revoked, self.modes[self.revoked])
+        except Exception as err:
+            raise RuntimeError(f'書き込まず切断だけを試行: {err}') from err
+        if self.req['Op'] == 'all':
+            keys = [key.encode() for key in self.req['CAs']]
+            # Always revoke configured CAs, even if the installed CA file
+            # has disappeared or is unsafe to read.
+            with attempt(errors, str(self.ca)):
+                keys.extend(key_lines(self.ca, self.modes[self.ca]))
+        else:
+            keys = [self.req['Key'].encode()]
+        for key in keys:
+            if key not in lines:
+                lines.append(key)
+        replace(self.revoked, b''.join(line + b'\n' for line in lines), self.modes[self.revoked])
+
+    def revoke(self):
+        # Deployment drift must neither prevent containment nor be silently
+        # accepted as a new baseline. Each step gets its own failure report.
+        errors = []
+        with attempt(errors, '失効一覧の更新を確認できません'):
+            self.append_revocations(errors)
+        with attempt(errors, '切断を確認できません'):
+            # Do not take a kill target from mutable state.json. Require the
+            # dedicated local account, even if its file manifest is damaged.
+            p = account(self.user)
+            require(p and p.pw_uid >= 20000 and p.pw_dir == str(self.home)
+                    and p.pw_gecos == 'penelope-grant-' + self.user
+                    and all(other.pw_uid != p.pw_uid or other.pw_name == self.user
+                            for other in pwd.getpwall()),
+                    'cannot identify dedicated account')
+            drain(self.user, p.pw_uid)
+        with attempt(errors, '配布時との差異'):
+            self.inspect()
+            require(self.uid, 'not deployed')
+        with attempt(errors, 'sshd'):
             self.verify(True)
-        finally:
+        with attempt(errors, 'unit / timer'):
             report(self.req['Since'])
+        require(not errors, '; '.join(errors))
 
     def desired(self):
         if self.req['Op'] == 'undeploy':
@@ -318,8 +396,7 @@ class Node:
         if not uid:
             users = pwd.getpwall()
             require(all(Path(p.pw_dir).resolve() != self.home for p in users), 'HOME collision')
-            used = {p.pw_uid for p in users}
-            uid = next(i for i in range(20000, 60000) if i not in used)
+            uid = available_uid()
         drop = f'Match User {self.user}\n' + ''.join(f'  {k} {v}\n' for k, v in self.settings.items())
         return uid, {
             self.ca: (''.join(k + '\n' for k in self.req['CAs'])).encode(),
@@ -329,6 +406,7 @@ class Node:
         }
 
     def change(self):
+        self.inspect()
         uid, files = self.desired()
         plan = []
         if uid != self.uid:
@@ -343,7 +421,10 @@ class Node:
         expect('apply')
         # Recheck after the prompt, before creating or replacing anything.
         other = Node(self.req)
+        other.inspect()
         require(self.old == other.old and self.uid == other.uid, 'changed during confirmation')
+        if not self.uid:
+            require(uid == available_uid(), 'UID changed during confirmation')
         with contextlib.ExitStack() as undo:
             undo.callback(run, 'systemctl', 'reload', 'ssh.service')
             for path in (BASE, self.root, self.home):
