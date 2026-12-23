@@ -21,6 +21,22 @@ class NotificationTests(unittest.TestCase):
             queue.ack()
             self.assertEqual('third', Outbox(path, limit=2).next_message())
 
+    def test_unrecognized_success_reports_login_and_end_without_raw_message(self):
+        with TemporaryDirectory() as directory:
+            queue = Outbox(Path(directory) / 'queue')
+            queue.accept('operator', dict(__CURSOR='c2', _BOOT_ID='boot', _PID='42',
+                         __REALTIME_TIMESTAMP='1000000',
+                         MESSAGE='Accepted password for operator unexpected <!channel>'))
+            queue.reap('newboot')
+            for event in ('login', 'end'):
+                message = queue.next_message()
+                self.assertIsNotNone(message)
+                self.assertTrue(message.startswith(event + ' '))
+                self.assertIn('unparsed', message)
+                self.assertIn('journal', message)
+                self.assertNotIn('<!channel>', message)
+                queue.ack()
+
     def test_resume_does_not_repeat_login_or_lose_end(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'queue'

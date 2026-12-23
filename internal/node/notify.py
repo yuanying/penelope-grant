@@ -35,6 +35,10 @@ def deliver(principal, message):
         return False
 
 
+def accepted_pattern(user):
+    return r'^Accepted \S+ for ' + re.escape(user) + ' '
+
+
 def monitor_start(pid):
     # The privileged sshd monitor logs Accepted and lives for the transport,
     # including -N. A forced disconnect need not log a matching close message.
@@ -88,14 +92,20 @@ class Outbox:
         if self.data.get('cursor') == cursor:
             return
         self.data['cursor'] = cursor
+        message = entry['MESSAGE']
+        if isinstance(message, list):  # journalctl encodes non-printable bytes as an array
+            message = bytes(message).decode('utf-8', errors='replace')
+        if not re.match(accepted_pattern(user), message):
+            return
         match = re.match(r'Accepted publickey for ' + re.escape(user) +
                          r' from ([0-9a-fA-F:.]+) port (\d+) ssh2: \S+-CERT '
                          r'(SHA256:[A-Za-z0-9+/]+) ID ([a-z0-9-]+/[a-z0-9-]+) \(serial ',
-                         entry['MESSAGE'])
-        if not match:
-            return
-        address, port, fingerprint, key_id = match.groups()
-        details = f'from={address} port={port} id={key_id} {fingerprint}'
+                         message)
+        if match:
+            address, port, fingerprint, key_id = match.groups()
+            details = f'from={address} port={port} id={key_id} {fingerprint}'
+        else:
+            details = 'details=unparsed ノードの journal を確認してください'
         when = timestamp(int(entry['__REALTIME_TIMESTAMP']) / 1000000)
         self.append(f'login {when} {details}')
         if len(self.active) >= self.limit:
@@ -119,8 +129,9 @@ def watch(principal):
     # --cursor includes the last record. Skip that exact cursor, not the first
     # available record (the old cursor may have rotated out of the journal).
     journal = subprocess.Popen([
-        'journalctl', '-q', '-f', '--no-tail', '-o', 'json', '--output-fields=MESSAGE,_PID,_BOOT_ID',
-        '--cursor=' + queue.data['cursor'], '--grep=^Accepted publickey for ' + user + ' ',
+        'journalctl', '-q', '-f', '--no-tail', '-o', 'json', '--all',
+        '--output-fields=MESSAGE,_PID,_BOOT_ID',
+        '--cursor=' + queue.data['cursor'], '--grep=' + accepted_pattern(user),
         '_UID=0', 'SYSLOG_IDENTIFIER=sshd', 'SYSLOG_IDENTIFIER=sshd-session',
     ], stdout=subprocess.PIPE)
     fragment = b''
