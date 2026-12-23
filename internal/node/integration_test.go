@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 // Only on a disposable runner prepared by test-node.sh. Never use a hardware CA.
 func TestRealNode(t *testing.T) {
 	dir := os.Getenv("NODE_TEST_DIR")
@@ -50,6 +54,18 @@ func TestRealNode(t *testing.T) {
 		if err := change(args...); err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
+	}
+	// An SSH login that already worked is not evidence that new logins work.
+	// Remove only this test's admin key between preview and reload.
+	adminKey := "/home/keeper/.ssh/authorized_keys"
+	s.In = readerFunc(func(p []byte) (int, error) {
+		run("sudo", "mv", adminKey, adminKey+".bak")
+		return copy(p, "alpha\n"), nil
+	})
+	err := s.Run([]string{"deploy", "alpha"})
+	run("sudo", "mv", adminKey+".bak", adminKey)
+	if err == nil || !strings.Contains(err.Error(), "新しい SSH") || exec.Command("id", s.Agent.User).Run() == nil {
+		t.Fatalf("failed admin probe did not roll back: %v", err)
 	}
 	// Earlier Match wins. Refuse, undo account/files and keep the admin route.
 	conflict := "/etc/ssh/sshd_config.d/00-conflict.conf"

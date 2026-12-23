@@ -15,6 +15,9 @@ sudo useradd -m -s /bin/bash keeper
 sudo install -d -m 0700 -o keeper /home/keeper/.ssh
 sudo install -m 0600 -o keeper admin.pub /home/keeper/.ssh/authorized_keys
 echo 'keeper ALL=(ALL:ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/keeper >/dev/null
+# visudo -c checks every included file, including the image's runner rule.
+sudo chmod 0440 /etc/sudoers.d/keeper /etc/sudoers.d/runner
+sudo visudo -c
 sudo install -m 0600 host /etc/ssh/test_host_key
 sudo systemctl disable --now ssh.socket || true
 sudo tee /etc/ssh/sshd_config >/dev/null <<'EOF'
