@@ -1,0 +1,7 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Review all changes to the signer manually. Keep both Go modules and major imports in sync in update PRs.",
+  "extends": ["config:recommended"],
+  "automerge": false,
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"]
+}
