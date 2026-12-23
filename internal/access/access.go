@@ -65,7 +65,7 @@ type Host struct {
 var (
 	idPattern     = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 	targetPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
-	invalid       = errors.New("申請の形式・住人・種類が不正です")
+	errInvalid    = errors.New("申請の形式・住人・種類が不正です")
 )
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }
@@ -75,27 +75,27 @@ func (r Request) validate(a config.Agent) error {
 		!slices.Contains([]string{"pending", "denied", "granted", "withdrawn", "expired"}, r.Status) ||
 		r.Created.IsZero() || r.Expires.Sub(r.Created) != 24*time.Hour || r.Minutes < 10 || r.Minutes > 480 ||
 		strings.TrimSpace(r.Reason) == "" || utf8.RuneCountInString(r.Reason) > 2000 || r.Review != "done" && r.Review != "none" {
-		return invalid
+		return errInvalid
 	}
 	if string(r.Plan) != "null" {
 		var plan string
 		if json.Unmarshal(r.Plan, &plan) != nil {
-			return invalid
+			return errInvalid
 		}
 		u, err := url.Parse(plan)
 		if err != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" {
-			return invalid
+			return errInvalid
 		}
 	}
 	if r.Status == "pending" && len(r.Response) > 0 && string(r.Response) != "null" {
-		return invalid
+		return errInvalid
 	}
 	if len(r.SSH.Targets) < 1 || len(r.SSH.Targets) > 8 {
-		return invalid
+		return errInvalid
 	}
 	for i, t := range r.SSH.Targets {
 		if !targetPattern.MatchString(t) || slices.Contains(r.SSH.Targets[:i], t) {
-			return invalid
+			return errInvalid
 		}
 	}
 	_, err := config.Key(r.SSH.PublicKey, ssh.KeyAlgoED25519)
@@ -105,7 +105,7 @@ func (r Request) validate(a config.Agent) error {
 func Pending(data []byte, a config.Agent, id string, now time.Time) (Request, error) {
 	var r Request
 	if json.Unmarshal(data, &r, json.RejectUnknownMembers(true)) != nil || r.ID != id {
-		return r, invalid
+		return r, errInvalid
 	}
 	if err := r.validate(a); err != nil {
 		return r, err
@@ -122,7 +122,7 @@ func List(data []byte, a config.Agent) ([]Request, error) {
 		Requests []Request `json:"requests"`
 	}
 	if json.Unmarshal(data, &l, json.RejectUnknownMembers(true)) != nil || l.Version != 1 || l.Requests == nil || len(l.Requests) > 25 {
-		return nil, invalid
+		return nil, errInvalid
 	}
 	seen := map[string]bool{}
 	for _, r := range l.Requests {
@@ -130,7 +130,7 @@ func List(data []byte, a config.Agent) ([]Request, error) {
 			return nil, err
 		}
 		if seen[r.ID] {
-			return nil, invalid
+			return nil, errInvalid
 		}
 		seen[r.ID] = true
 	}

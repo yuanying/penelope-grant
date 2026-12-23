@@ -39,7 +39,8 @@ func (w *limited) Write(p []byte) (int, error) {
 }
 
 func (c Client) Call(op, id string, input []byte) ([]byte, error) {
-	if !(op == "list" && id == "" || (op == "show" || op == "respond") && ValidID(id)) {
+	valid := op == "list" && id == "" || (op == "show" || op == "respond") && ValidID(id)
+	if !valid {
 		return nil, failure{2}
 	}
 	a := c.Agent
