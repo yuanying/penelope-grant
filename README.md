@@ -4,7 +4,7 @@
 
 **許可中は対象の root を渡すと考えてください。** 対象と期限を制限しても、root が作った別の入口、コピーした資格、別の機械への侵入は防げません。期限で止まるのは新しいログインだけです。Touch ID の画面に署名内容は出ません。Mac と手元のコード・設定を信用できることが前提です。
 
-申請を扱う `penelope-access` が別に必要です。ノードへの配布・取り消しは本人の管理用 SSH で行います。**ログインと終了の外部通知はまだ含みません。** 通知を別途用意し、許可前の拒否と取り消しまでを試験環境で確認するまでは本番で使わないでください。
+申請を扱う `penelope-access` が別に必要です。ノードへの配布・取り消しは本人の管理用 SSH で行います。各ノードから Slack にログインと終了を直接知らせます。通知の到着、許可前の拒否と取り消しまでを試験環境で確認するまでは本番で使わないでください。
 
 ## 最初の準備
 
@@ -69,9 +69,15 @@ ssh -T -a -S none -o StrictHostKeyChecking=yes admin@192.0.2.1 \
   sudo -n k3s kubectl --context=default -n lab exec -i helper-0 -c backend -- penelope-access list
 ```
 
-### 4. ノードに配る
+### 4. Slack の通知先を用意する
 
-Ubuntu 24.04 / Debian 13（amd64・arm64）で、OpenSSH サーバー（`ssh.service`、PAM、`sshd_config.d/*.conf` の読み込み）、systemd と logind、sudo（`/etc/sudoers.d` の読み込み）、ユーザー管理コマンド、`/usr/bin/python3` と標準ライブラリ、ホストの `/proc` が必要です。専用ユーザー・同名のファイルや HOME を先に作らないでください。
+1. 送り元 IP や申請 ID を見せてよい人だけのチャンネルを作ります。Slack のアプリ管理画面で対象ワークスペースにアプリを作り、[Incoming Webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/) を有効にします。
+2. 「Add New Webhook to Workspace」でチャンネルを選び、投稿を許可します。発行された Webhook URL は投稿権限そのものです。**設定 JSON・リポジトリ・コマンド・環境変数には入れません。** 配布時だけ Mac で非表示の問いに入力します。画面や入出力を記録する端末、標準入力を記録する sudo は使わず、貼り付け後はクリップボードを消してください。
+3. 各ノードからクラスタを介さずに DNS と `hooks.slack.com` への HTTPS（443）が使え、時刻と信頼するルート証明書が正しいことを確認します。ノードごとに URL を分けると、漏れたときに個別に失効できます。**許可中の root は URL を読め、偽の通知を投稿したり通知を止めたりできます。**
+
+### 5. ノードに配る
+
+Ubuntu 24.04 / Debian 13（amd64・arm64）で、OpenSSH サーバー（`ssh.service`、PAM、`sshd_config.d/*.conf` の読み込み）、systemd と logind、sshd の認証成功を記録する journal（標準の INFO・SHA256 指紋）、sudo（`/etc/sudoers.d` の読み込み）、ユーザー管理コマンド、`/usr/bin/python3` と標準ライブラリ、ホストの `/proc` が必要です。専用ユーザー・同名のファイルや HOME を先に作らないでください。
 
 1. 本人が対象の管理用 SSH を別の端末にも 1 本残します。管理接続は `admin@address` と `port` に直結し、設定の `host_keys` だけを信用します。SSH 設定ファイルや多重化、転送は使いません。標準の鍵かローカルの ssh-agent にある**管理用の鍵**で対話なしに入り、`sudo -n` で管理できることを確認します。
 2. 下のように **1 台ずつ**実行します。コード・設定とも確認したコミットのままにします。実行前の差分で UID・HOME・CA・principal・sudo・sshd を確認し、90 秒以内に対象名を入力します。やめるときは空で Enter。例は版・CA 表示と差分の一部を省略しています。
@@ -89,12 +95,30 @@ deploy alpha (keeper@192.0.2.2:22)
   "/etc/sudoers.d/penelope-grant-operator"
   "+ operator ALL=(ALL:ALL) NOPASSWD: ALL"
   ...
-実行する場合だけ対象名 alpha を入力:
+実行する場合だけ対象名 alpha を入力: alpha
+Slack Incoming Webhook URL（非表示）:
 ```
+
+初回は対象名の確認に続いて 90 秒以内に URL を入力します。SSH の標準入力で渡し、ノードの `/etc/ssh/penelope-grant/<user>/webhook` に root 専用（0600）で置きます。通常の再配布では聞きません。
 
 3. 専用ユーザーはユーザーにも実行中のプロセスにも使われていない UID（59999 から 59000 まで降順に選択）、パスワードなし、root 所有の HOME です。`/etc/ssh/penelope-grant/<user>/` に CA 公開鍵・principal・失効一覧と管理記録、`/etc/ssh/sshd_config.d/90-penelope-grant-<user>.conf` にそのユーザーだけの設定を置きます。通常の公開鍵と転送は無効です。ファイルとアカウントは再実行のたびに照合し、失効一覧を配り直しで空にしません。
 4. 管理接続を開いたまま `visudo -c`、`sshd -t`、`sshd -T -C` で専用ユーザーと他のユーザーへの適用範囲を確認し、reload 後に別の新しい管理接続で sudo まで試します。失敗時は変更を戻して reload します。全体設定・Include・Match の順序・防火壁は自動修正しません。異常終了や通信断では復旧も未確認です。残してある管理接続でファイルとサービスを点検してください。
-5. 管理接続が通り、許可前・別の対象・別のユーザー・期限後のログインが拒否されること、許可中だけ sudo が使え、下の取り消しで既存接続も切れることを確認してから次へ進みます。
+5. 以下の試験でチャンネルに `iris:alpha test` と時刻が届くことを確認します。管理接続が通り、許可前・別の対象・別のユーザー・期限後のログインが拒否されること、許可中だけ sudo が使え、下の取り消しで既存接続も切れること、実際のログインと終了も通知されることを確認してから次へ進みます。
+
+```sh
+"$pg" --config "$cfg" --agent iris notify-test alpha
+```
+
+通知サービス `penelope-grant-notify-operator.service`（末尾は専用ユーザー名）は sshd と独立して動きます。認証した接続ごとに、住人と対象、`login`（認証時）または `end`（接続ごとの sshd の終了を検出した時）、UTC 時刻、送り元 IP とポート、証明書 ID と鍵の指紋を知らせます。認証方式や記録の書式が想定と違って詳細を読めない場合も、開始と終了を `details=unparsed` とともに知らせるので、ノードの journal を確認してください。`ssh -N` を含み、多重化したコマンドごとには鳴りません。sudo の引数やコマンドは送りません。
+
+送れない間もログインできます。未送信分はノード上の `notify.json` に保存して 5 秒後から順に再送します。住人ごとに 256 件までで、超えたら古い通知から捨て、次の投稿に `dropped=件数` を付けます。同時に追跡できる接続も 256 本までで、超過した分の終了もこの件数に含めます。応答が失われると重複することがあり、読み取る前に journal から消えた記録は拾えません。テスト送信は即時の 1 回だけで、失敗しても再送しません。
+
+**URL を替えるとき**は新しい Webhook を用意して、対象ごとに次を実行します。古い URL は表示されません。未送信分も新しい宛先に届きます。到着を確認して古い Webhook を Slack 側で削除します。漏えいが疑われる場合は先に削除してください。
+
+```sh
+"$pg" --config "$cfg" --agent iris deploy alpha --rotate-webhook
+"$pg" --config "$cfg" --agent iris notify-test alpha
+```
 
 開発者向けの `make test-node` は使い捨ての GitHub ホストランナー専用です。実際の sshd 設定とユーザーを変更するので、手元や運用中のホストでは実行しません。
 
@@ -163,7 +187,7 @@ alpha: 閉じた
 
 ### 元に戻す・OS を入れ直す
 
-まず開いた許可を取り消し、管理用 SSH を残して 1 台ずつ実行します。
+まず開いた許可を取り消し、終了の通知を確認します。通知サービス・URL・未送信分も消えるためです。管理用 SSH を残して 1 台ずつ実行します。使わなくなった Webhook は Slack 側でも削除してください。
 
 ```sh
 "$pg" --config "$cfg" --agent iris undeploy alpha
@@ -175,6 +199,7 @@ OS の入れ直しで失効一覧も失ったら、古い証明書が復活し�
 
 ## 困ったとき
 
+- **通知が来ない**: 新しい許可は出さず、`notify-test`、管理用 SSH での `systemctl is-active penelope-grant-notify-operator.service`、sshd の認証成功記録、DNS・HTTPS・チャンネルを確認します。URL は表示せず、不明なら交換します。通知が無いことは未接続の証拠にはなりません。
 - **署名できない**: `git status` と `git -C "$cfg" status`、ビルド時の版、設定の `grant.json` が追跡済みか、CA のラベルと公開鍵、時計、Touch ID を確認します。変更は確認してからコミットし直し、再ビルドします。SSH 越しには署名しません。期限が来たら別の Mac を使います。両方使えなければ本人が自分の SSH で作業します。
 - **返せたか分からない**: 署名前に Mac の `~/.local/state/penelope-grant/` に「未確定」で記録し、証明書を検証して追記します。応答が確認できないときは同じ内容を一度だけ再送します。なお不明なら **渡ったものとして扱い、控えを消さず、再署名しません**。`list` は通信に失敗しても未確定を表示します。署名を途中で取り消した場合も控えが残り得ます。
 - **閉じられない**: その対象は開いたままと扱います。管理経路で隔離し、ホスト鍵・sudo・管理記録・失効一覧・logind・プロセスと接続を点検し、取り消しを再実行します。失効一覧を手で空にしないでください。

@@ -21,6 +21,9 @@ import (
 //go:embed remote.py
 var script string
 
+//go:embed notify.py
+var notifier string
+
 // Only this constant passes through the remote shell. Program and parameters
 // occupy separate JSON lines on the authenticated channel, never argv.
 const bootstrap = `sudo -n /usr/bin/python3 -I -u -c 'import sys,json; exec(json.loads(sys.stdin.readline()))'`
@@ -102,6 +105,14 @@ func (s Session) exchange(t config.Target, req request, in io.Writer, out io.Rea
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &msg, json.RejectUnknownMembers(true)); err != nil {
 			return err
+		}
+		if msg.Event == "webhook" && req.Op == "deploy" && next == "probe" && s.ReadWebhook != nil {
+			secret, err := s.ReadWebhook()
+			if err != nil || send(string(secret)) != nil {
+				return errors.New("通知用 URL を渡せません")
+			}
+			s.ReadWebhook = nil
+			continue
 		}
 		if msg.Event == "error" {
 			return errors.New(strings.Join(msg.Lines, "; "))

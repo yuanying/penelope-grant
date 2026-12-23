@@ -19,6 +19,7 @@ SSH = Path('/etc/ssh')
 BASE = SSH / 'penelope-grant'
 DROP = SSH / 'sshd_config.d'
 SUDO = Path('/etc/sudoers.d')
+UNITS = Path('/etc/systemd/system')
 
 
 def require(condition, message):
@@ -41,6 +42,18 @@ def send(event, *lines):
 def expect(value):
     require(select.select([sys.stdin], [], [], 90)[0], 'timeout')
     require(json.loads(sys.stdin.readline()) == value, 'cancelled')
+
+
+def receive_webhook():
+    send('webhook')
+    try:
+        require(select.select([sys.stdin], [], [], 90)[0], 'timeout')
+        value = json.loads(sys.stdin.readline())
+        if re.fullmatch(r'https://hooks\.slack\.com/services/[\w-]+/[\w-]+/[\w-]+', value, re.ASCII):
+            return value.encode()
+    except Exception:
+        pass
+    raise RuntimeError('Slack Incoming Webhook URL が不正または未入力です')
 
 
 def directory(path):
@@ -255,7 +268,12 @@ class Node:
         self.principals = self.root / 'principals'
         self.sudo = SUDO / ('penelope-grant-' + u)
         self.drop = DROP / ('90-penelope-grant-' + u + '.conf')
-        self.modes = {self.ca: 0o644, self.principals: 0o644, self.sudo: 0o440,
+        self.hook = self.root / 'webhook'
+        self.notifier = self.root / 'notify.py'
+        self.queue = self.root / 'notify.json'
+        self.unit = UNITS / ('penelope-grant-notify-' + u + '.service')
+        self.notify_modes = {self.hook: 0o600, self.notifier: 0o600, self.unit: 0o644}
+        self.modes = {**self.notify_modes, self.ca: 0o644, self.principals: 0o644, self.sudo: 0o440,
                       self.drop: 0o644, self.revoked: 0o644, self.state: 0o600}
         self.settings = {
             'AuthenticationMethods': 'publickey', 'AuthorizedKeysFile': 'none',
@@ -268,7 +286,7 @@ class Node:
         self.uid = None
 
     def inspect(self):
-        for d in (SSH, DROP, SUDO, self.home.parent):
+        for d in (SSH, DROP, SUDO, UNITS, self.home.parent):
             directory(d)
         if os.path.lexists(BASE):
             directory(BASE)
@@ -286,6 +304,9 @@ class Node:
             self.old[self.revoked] = b''.join(line + b'\n' for line in lines)
             errors = []
             for path, mode in self.modes.items():
+                # An older deployment may predate notifications entirely.
+                if path in self.notify_modes and str(self.unit) not in meta['files']:
+                    continue
                 if path in (self.state, self.revoked) or not self.uid:
                     continue
                 with attempt(errors, str(path)):
@@ -299,6 +320,11 @@ class Node:
                 self.check_user(self.uid)
         for path in self.modes:
             if path not in self.old:
+                require(not os.path.lexists(path), f'unmanaged file: {path}')
+        if self.unit in self.old:
+            read(self.queue, 0o600)
+        else:
+            for path in (self.queue, self.queue.with_suffix('.tmp')):
                 require(not os.path.lexists(path), f'unmanaged file: {path}')
         if not self.uid:
             require(not account(self.user) and not os.path.lexists(self.home),
@@ -386,6 +412,24 @@ class Node:
             report(self.req['Since'])
         require(not errors, '; '.join(errors))
 
+    def notify_test(self):
+        self.inspect()
+        require(self.unit in self.old, 'notifications not deployed')
+        run('systemctl', 'is-active', '--quiet', self.unit.name)
+        result = subprocess.run(['/usr/bin/python3', '-I', self.notifier, 'test'],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        require(result.returncode == 0, 'Slack へのテスト送信に失敗しました')
+        send('report', 'Slack のチャンネルで test を確認してください')
+
+    def start_notifications(self):
+        run('systemctl', 'daemon-reload')
+        run('systemctl', 'enable', self.unit.name)
+        run('systemctl', 'restart', self.unit.name)
+        run('systemctl', 'is-active', '--quiet', self.unit.name)
+
+    def stop_notifications(self):
+        run('systemctl', 'disable', '--now', self.unit.name)
+
     def desired(self):
         if self.req['Op'] == 'undeploy':
             require(self.uid, 'not deployed')
@@ -398,7 +442,28 @@ class Node:
             require(all(Path(p.pw_dir).resolve() != self.home for p in users), 'HOME collision')
             uid = available_uid()
         drop = f'Match User {self.user}\n' + ''.join(f'  {k} {v}\n' for k, v in self.settings.items())
+        unit = f'''[Unit]
+Description=SSH access notifications for {self.user}
+After=systemd-journald.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I {self.notifier}
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={self.root}
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+'''
         return uid, {
+            self.notifier: self.req['Notifier'].encode(), self.unit: unit.encode(),
+            self.hook: self.old.get(self.hook),
             self.ca: (''.join(k + '\n' for k in self.req['CAs'])).encode(),
             self.principals: (self.principal + '\n').encode(),
             self.sudo: f'{self.user} ALL=(ALL:ALL) NOPASSWD: ALL\n'.encode(),
@@ -408,17 +473,26 @@ class Node:
     def change(self):
         self.inspect()
         uid, files = self.desired()
+        need_hook = uid and (self.hook not in self.old or self.req['Rotate'])
         plan = []
         if uid != self.uid:
             action = '+' if uid else '- after terminating sessions:'
             plan.append(f'{action} {self.user} uid={uid or self.uid} HOME={self.home}')
         for path in self.modes:
+            if path == self.hook:
+                if need_hook or (not uid and path in self.old):
+                    plan.append(('+ ' if uid else '- ') + str(path) + ' (非表示)')
+                continue
             if path != self.state and self.old.get(path) != files.get(path):
                 plan.append(str(path))
+                if path == self.notifier:
+                    continue
                 plan.extend('- ' + line for line in self.old.get(path, b'').decode().splitlines())
                 plan.extend('+ ' + line for line in files.get(path, b'').decode().splitlines())
         send('plan', *(plan or ['no changes']))
         expect('apply')
+        if need_hook:
+            files[self.hook] = receive_webhook()
         # Recheck after the prompt, before creating or replacing anything.
         other = Node(self.req)
         other.inspect()
@@ -431,10 +505,17 @@ class Node:
                 if not path.exists():
                     path.mkdir(mode=0o755)
                     undo.callback(path.rmdir)
+            # Restore the old service only after its files have been restored.
+            if self.unit in self.old:
+                undo.callback(self.start_notifications)
+            else:
+                undo.callback(run, 'systemctl', 'daemon-reload')
             if not uid:
                 undo.callback(replace, self.ca, self.old[self.ca], self.modes[self.ca])
                 replace(self.ca, b'', self.modes[self.ca])
                 drain(self.user, self.uid)
+                if self.unit in self.old:
+                    self.stop_notifications()
                 run('userdel', self.user)
                 undo.callback(self.create, self.uid)
             files[self.state] = self.metadata(files, uid)
@@ -462,9 +543,25 @@ class Node:
             run('systemctl', 'reload', 'ssh.service')
             send('probe')
             expect('commit')
-            if publish:
-                replace(self.ca, files[self.ca], self.modes[self.ca])
-            if not uid:
+            if uid:
+                if self.unit not in self.old:
+                    # Anchor before publishing trust, even if service startup
+                    # or a reboot delays the first read of the journal.
+                    last = run('journalctl', '-q', '-n1', '-o', 'json', '--output-fields=_PID')
+                    initial = json.dumps({'cursor': json.loads(last)['__CURSOR']}).encode()
+                    undo.callback(self.queue.unlink, missing_ok=True)
+                    undo.callback(self.queue.with_suffix('.tmp').unlink, missing_ok=True)
+                    replace(self.queue, initial, 0o600)
+                    undo.callback(self.stop_notifications)
+                self.start_notifications()
+                if publish:
+                    replace(self.ca, files[self.ca], self.modes[self.ca])
+            else:
+                run('systemctl', 'daemon-reload')
+                if self.unit in self.old:
+                    undo.callback(replace, self.queue, read(self.queue, 0o600), 0o600)
+                    self.queue.unlink()
+                    self.queue.with_suffix('.tmp').unlink(missing_ok=True)
                 self.home.rmdir()
             undo.pop_all()
 
@@ -487,6 +584,8 @@ def main():
     node = Node(req)
     if req['Op'] in ('revoke', 'all'):
         node.revoke()
+    elif req['Op'] == 'notify-test':
+        node.notify_test()
     else:
         node.change()
     send('done')

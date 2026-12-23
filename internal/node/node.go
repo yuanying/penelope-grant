@@ -16,13 +16,14 @@ import (
 )
 
 type Session struct {
-	Agent  config.Agent
-	CAs    []config.CA
-	Store  receipt.Store
-	Call   func(string, string, []byte) ([]byte, error)
-	In     io.Reader
-	Out    io.Writer
-	remote func(config.Target, request) error
+	Agent       config.Agent
+	CAs         []config.CA
+	Store       receipt.Store
+	Call        func(string, string, []byte) ([]byte, error)
+	In          io.Reader
+	Out         io.Writer
+	ReadWebhook func() ([]byte, error)
+	remote      func(config.Target, request) error
 }
 
 type request struct {
@@ -30,6 +31,8 @@ type request struct {
 	CAs                                    []string
 	Key                                    string
 	Since                                  int64
+	Notifier                               string
+	Rotate                                 bool
 }
 
 func ValidArgs(args []string) bool {
@@ -37,7 +40,9 @@ func ValidArgs(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "deploy", "undeploy":
+	case "deploy":
+		return config.ValidName(args[1]) && (len(args) == 2 || len(args) == 3 && args[2] == "--rotate-webhook")
+	case "undeploy", "notify-test":
 		return len(args) == 2 && config.ValidName(args[1])
 	case "revoke":
 		if args[1] != "--all" {
@@ -65,6 +70,11 @@ func (s Session) Run(args []string) error {
 		req.CAs = append(req.CAs, ca.PublicKey)
 	}
 	names := args[1:]
+	if req.Op == "deploy" {
+		req.Notifier = notifier
+		req.Rotate = len(args) == 3
+		names = args[1:2]
+	}
 	var records []receipt.Record
 	var result error
 	if args[0] == "revoke" {

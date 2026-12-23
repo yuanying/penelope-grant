@@ -4,9 +4,13 @@ package node
 
 import (
 	"bytes"
+	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,7 +35,54 @@ func TestRealNode(t *testing.T) {
 		}
 		return strings.TrimSpace(string(data))
 	}
+	// The fake sink rejects deliveries until a real SSH login succeeds.
+	listener, err := net.Listen("tcp", "192.0.2.2:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offline atomic.Bool
+	offline.Store(true)
+	failed := make(chan struct{}, 1)
+	messages := make(chan string, 32)
+	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct{ Text string }
+		if req.Method != "POST" || req.URL.Path != "/services/example/channel/fake-token" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if offline.Load() {
+			select {
+			case failed <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		messages <- body.Text
+		_, _ = w.Write([]byte("ok"))
+	})}
+	go func() { _ = server.ServeTLS(listener, dir+"/sink.crt", dir+"/sink.key") }()
+	defer func() { _ = server.Close() }()
+	expect := func(fields ...string) {
+		t.Helper()
+		select {
+		case msg := <-messages:
+			for _, field := range fields {
+				if !strings.Contains(msg, field) {
+					t.Fatalf("missing %s: %s", field, msg)
+				}
+			}
+			if strings.Contains(msg, "sudo") || strings.Contains(msg, "nohup") {
+				t.Fatal("command in notification")
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatalf("missing notification: %v", fields)
+		}
+	}
 	s, r := fixture(t)
+	s.ReadWebhook = func() ([]byte, error) {
+		return []byte("https://" + "hooks.slack.com/services/example/channel/fake-token"), nil
+	}
 	target := &s.Agent.Targets[0]
 	target.Port = 2222
 	target.HostKeys = []string{run("ssh-keygen", "-y", "-f", dir+"/host")}
@@ -47,6 +98,9 @@ func TestRealNode(t *testing.T) {
 		t.Helper()
 		s.In = strings.NewReader("alpha\n")
 		err := s.Run(args)
+		if strings.Contains(s.Out.(*bytes.Buffer).String(), "fake-token") {
+			t.Fatal("webhook disclosed")
+		}
 		t.Log(s.Out.(*bytes.Buffer).String())
 		s.Out.(*bytes.Buffer).Reset()
 		return err
@@ -71,7 +125,7 @@ func TestRealNode(t *testing.T) {
 		run("sudo", "mv", adminKey, adminKey+".bak")
 		return copy(p, "alpha\n"), nil
 	})
-	err := s.Run([]string{"deploy", "alpha"})
+	err = s.Run([]string{"deploy", "alpha"})
 	run("sudo", "mv", adminKey+".bak", adminKey)
 	if err == nil || !strings.Contains(err.Error(), "新しい SSH") || exec.Command("id", s.Agent.User).Run() == nil {
 		t.Fatalf("failed admin probe did not roll back: %v", err)
@@ -87,9 +141,14 @@ func TestRealNode(t *testing.T) {
 	}
 	run("sudo", "rm", conflict)
 	must("deploy", "alpha")
+	s.ReadWebhook = func() ([]byte, error) { return []byte("invalid-fake-token"), nil }
+	if err := change("deploy", "alpha", "--rotate-webhook"); err == nil || strings.Contains(err.Error(), "fake-token") {
+		t.Fatal("accepted or exposed an invalid replacement")
+	}
+	s.ReadWebhook = func() ([]byte, error) { t.Fatal("asked again"); return nil, nil }
 	must("deploy", "alpha")
 	sign := func(principal, valid string) {
-		run("ssh-keygen", "-q", "-s", dir+"/ca", "-I", "test", "-n", principal, "-V", valid, "-O", "clear", dir+"/client.pub")
+		run("ssh-keygen", "-q", "-s", dir+"/ca", "-I", r.Spec.ID, "-n", principal, "-V", valid, "-O", "clear", dir+"/client.pub")
 	}
 	ssh := func(user string, args ...string) *exec.Cmd {
 		return exec.Command("ssh", append([]string{"-F", "/dev/null", "-p", "2222", "-oBatchMode=yes", "-oIdentitiesOnly=yes", "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + dir + "/known", "-i", dir + "/client", "-l", user}, args...)...)
@@ -112,6 +171,18 @@ func TestRealNode(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("login: %s %v", out, err)
 	}
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no failed delivery")
+	}
+	offline.Store(false)
+	fp := strings.Fields(run("ssh-keygen", "-lf", dir+"/client.pub"))[1]
+	expect("iris:alpha", "login ", "192.0.2.2", r.Spec.ID, fp)
+	expect("iris:alpha", "end ", "192.0.2.2", r.Spec.ID, fp)
+	// Admin probes and rejected logins must not appear before this marker.
+	must("notify-test", "alpha")
+	expect("iris:alpha", "test ")
 	pid := run("sudo", "cat", pidFile)
 	run("sudo", "kill", "-0", pid)
 	// The control sockets are readiness signals, not timers for authentication.
@@ -151,6 +222,13 @@ func TestRealNode(t *testing.T) {
 	must("revoke", r.ID)
 	closed(mux)
 	closed(idle)
+	// One pair per authenticated transport, not per multiplexed command.
+	expect("login ", r.Spec.ID)
+	expect("login ", r.Spec.ID)
+	expect("end ", r.Spec.ID)
+	expect("end ", r.Spec.ID)
+	must("notify-test", "alpha")
+	expect("test ")
 	if exec.Command("sudo", "kill", "-0", pid).Run() == nil {
 		t.Fatal("root nohup survived")
 	}
@@ -237,6 +315,10 @@ func TestRealNode(t *testing.T) {
 	closed(drift)
 	deny(s.Agent.User)
 	must("undeploy", "alpha")
+	if exec.Command("systemctl", "is-active", "--quiet", "penelope-grant-notify-testresident.service").Run() == nil ||
+		exec.Command("sudo", "test", "-e", root+"/webhook").Run() == nil {
+		t.Fatal("notifier survived undeploy")
+	}
 	if exec.Command("id", s.Agent.User).Run() == nil {
 		t.Fatal("account survived undeploy")
 	}
