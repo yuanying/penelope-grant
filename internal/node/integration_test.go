@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yuanying/penelope-grant/internal/receipt"
 )
 
 type readerFunc func([]byte) (int, error)
@@ -55,6 +57,13 @@ func TestRealNode(t *testing.T) {
 			t.Fatalf("%v: %v", args, err)
 		}
 	}
+	// A file under the expected name is not evidence of ownership.
+	sudoFile := "/etc/sudoers.d/penelope-grant-testresident"
+	run("sudo", "install", "-m", "440", "/dev/null", sudoFile)
+	if err := change("deploy", "alpha"); err == nil || !strings.Contains(err.Error(), "unmanaged file") {
+		t.Fatalf("failed to protect existing file: %v", err)
+	}
+	run("sudo", "rm", sudoFile)
 	// An SSH login that already worked is not evidence that new logins work.
 	// Remove only this test's admin key between preview and reload.
 	adminKey := "/home/keeper/.ssh/authorized_keys"
@@ -151,7 +160,35 @@ func TestRealNode(t *testing.T) {
 	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
 		t.Fatal(string(out), err)
 	}
+	// A second operator revokes an unrelated key at the same time as --all.
+	// Neither update may disappear, including after rotating the CA.
+	second := s
+	second.Out = new(bytes.Buffer)
+	second.Store = receipt.Store(t.TempDir() + "/records")
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/spare")
+	r.Spec.PublicKey = run("ssh-keygen", "-y", "-f", dir+"/spare")
+	if err := second.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- second.Run([]string{"revoke", r.ID}) }()
 	must("revoke", "--all")
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	deny(s.Agent.User)
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/fresh")
+	s.CAs[0].PublicKey = run("ssh-keygen", "-y", "-f", dir+"/fresh")
+	must("deploy", "alpha")
+	run("mv", dir+"/fresh", dir+"/ca")
+	run("mv", dir+"/fresh.pub", dir+"/ca.pub")
+	sign("iris:alpha", "-1m:+1h")
+	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal(string(out), err)
+	}
+	run("mv", dir+"/spare", dir+"/client")
+	run("mv", dir+"/spare.pub", dir+"/client.pub")
+	sign("iris:alpha", "-1m:+1h")
 	deny(s.Agent.User)
 	must("undeploy", "alpha")
 	if exec.Command("id", s.Agent.User).Run() == nil {

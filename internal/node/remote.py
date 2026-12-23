@@ -128,7 +128,13 @@ def processes(user, uid, sockets, kill):
                     if match:
                         sockets.add(match[1])
                 if kill:
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    # A standalone system service running as this UID is for
+                    # the operator to review, not a login session to kill.
+                    # Keep counting it: we cannot certify a clean shutdown.
+                    groups = (proc / 'cgroup').read_text()
+                    service = re.search(r'/system\.slice/([^/\n]+\.service)(?:/|$)', groups, re.M)
+                    if not service or service[1] in ('ssh.service', 'sshd.service'):
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
         except (ProcessLookupError, FileNotFoundError):
             # Vanishing processes are normal; a missing /proc facility isn't.
             if proc.exists() and (proc / 'status').exists():
@@ -270,7 +276,7 @@ class Node:
             opts = run('sshd', '-T', '-C', f"user={user},host=x,addr={self.req['Source']}")
             effective = dict(line.split(' ', 1) for line in opts.splitlines() if ' ' in line)
             if active and user == self.user:
-                for key, want in (self.settings | {'UsePAM': 'yes'}).items():
+                for key, want in (self.settings | {'UsePAM': 'yes', 'PubkeyAuthentication': 'yes'}).items():
                     require(effective.get(key.lower()) == want, f'{key} not effective for {user}')
             else:
                 ca = effective.get('trustedusercakeys')
@@ -296,9 +302,11 @@ class Node:
         replace(self.revoked, current, self.modes[self.revoked])
         replace(self.state, self.metadata(updated, self.uid), self.modes[self.state])
         # Never roll back a revocation, even if subsequent verification fails.
-        drain(self.user, self.uid)
-        self.verify(True)
-        report(self.req['Since'])
+        try:
+            drain(self.user, self.uid)
+            self.verify(True)
+        finally:
+            report(self.req['Since'])
 
     def desired(self):
         if self.req['Op'] == 'undeploy':
