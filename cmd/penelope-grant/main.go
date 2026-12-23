@@ -19,6 +19,7 @@ import (
 	"github.com/yuanying/penelope-grant/internal/node"
 	"github.com/yuanying/penelope-grant/internal/receipt"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/term"
 )
 
 func main() {
@@ -39,7 +40,7 @@ func run(args []string) error {
 	label := flags.String("ca", "", "この Mac の CA ラベル（grant のみ）")
 	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 | undeploy 対象 | revoke ID | revoke --all [対象…]")
+		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | revoke ID | revoke --all [対象…]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -103,6 +104,14 @@ func run(args []string) error {
 			}
 			defer func() { _ = tty.Close() }()
 			n.In, n.Out = tty, tty
+			n.ReadWebhook = func() ([]byte, error) {
+				if _, err := fmt.Fprint(tty, "Slack Incoming Webhook URL（非表示）: "); err != nil {
+					return nil, err
+				}
+				value, err := term.ReadPassword(int(tty.Fd()))
+				_, newlineErr := fmt.Fprintln(tty)
+				return value, errors.Join(err, newlineErr)
+			}
 		}
 		return n.Run(flags.Args())
 	}

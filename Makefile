@@ -19,6 +19,7 @@ tidy: ## Tidy both modules
 	cd tools && go mod tidy
 test: ## Run local unit tests
 	go test ./...
+	python3 -B -m unittest discover -s internal/node
 test-openssh: ## Exercise ssh-keygen with a disposable software test key
 	go test -tags=openssh ./internal/cert
 test-node: ## Exercise real sshd/systemd (disposable GitHub runner only)
