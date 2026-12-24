@@ -1,0 +1,144 @@
+// Package kube delivers short-lived grants and tracks them by issuer markers.
+package kube
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/yuanying/penelope-grant/internal/cert"
+	"github.com/yuanying/penelope-grant/internal/config"
+	"golang.org/x/crypto/ssh"
+)
+
+type Session struct {
+	Agent  config.Agent
+	Kube   *config.Kube
+	Planes []config.Target
+	In     io.Reader
+	Out    io.Writer
+	CA     string
+	Check  func() error
+	Sign   func(cert.Spec) (string, error)
+	run    func(time.Duration, []string, []byte) ([]byte, int)
+}
+
+func (s Session) permission(name string) (config.Permission, error) {
+	if s.Kube != nil {
+		for _, p := range s.Kube.Permissions {
+			if p.Agent == s.Agent.Name && p.Name == name {
+				return p, nil
+			}
+		}
+	}
+	return config.Permission{}, errors.New("住人と権限の組が設定にありません")
+}
+
+// Check the wire format, not JWT authenticity (that belongs to the API server).
+var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+
+type issued struct {
+	Token   string    `json:"token"`
+	Expires time.Time `json:"expires"`
+	TokenID string    `json:"token_id"`
+}
+
+func (s Session) Grant(name string, duration time.Duration, plane string) error {
+	p, err := s.permission(name)
+	if err != nil {
+		return err
+	}
+	if duration < 10*time.Minute || duration > 8*time.Hour || duration%time.Second != 0 {
+		return errors.New("時間は 10〜480 分、秒単位で指定してください")
+	}
+	i := slices.IndexFunc(s.Planes, func(t config.Target) bool { return plane == "" || plane == t.Name })
+	if i < 0 {
+		return errors.New("発行先の control plane が設定にありません")
+	}
+	target := s.Planes[i]
+	marks, err := s.show()
+	if err != nil {
+		return err
+	}
+	for _, m := range marks {
+		if m.matches(p) {
+			return fmt.Errorf("閉じていない印があります。先に revoke: %s 期限 %s", m.ID, m.Expires.Local().Format(time.RFC3339))
+		}
+	}
+	if !s.patch(p, nil, true) {
+		return errors.New("届け先の Secret への書き込みを確認できません")
+	}
+	pub, key, err := disposable()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	var nonce [12]byte
+	rand.Read(nonce[:])
+	id := fmt.Sprintf("mac-%s-%x", now.Format("20060102"), nonce)
+	spec := cert.Spec{
+		ID:         "kube/" + p.Agent + "/" + id,
+		Principals: []string{"kube-issuer:" + s.Kube.Cluster},
+		CA:         s.CA, PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))),
+		From: now.Add(-5 * time.Minute), Before: now.Add(5 * time.Minute),
+		Command: fmt.Sprintf("issue %s %s %d %s", p.Agent, name, duration/time.Second, id),
+	}
+	a := s.Agent
+	if _, err := fmt.Fprintf(s.Out, "%s %s → %s / %s (%s)\n%s\n"+
+		"発行先 %s / %s、期間 %s（期限の目安 %s）\n"+
+		"届け先 %s %s/Secret %s キー %s、Pod %s\n"+
+		"署名: %s %s %s（%s から %s）\n許す場合だけ権限名 %s を入力: ",
+		id, p.Agent, s.Kube.Cluster, name, p.Context, p.Description,
+		target.Name, target.Address, duration, now.Add(duration).Format(time.RFC3339),
+		a.Destination, a.Namespace, p.Secret, name, a.Pod,
+		spec.Principals[0], spec.Command, ssh.FingerprintSHA256(pub), spec.From.Format(time.RFC3339), spec.Before.Format(time.RFC3339), name); err != nil {
+		return err
+	}
+	answer, err := bufio.NewReader(s.In).ReadString('\n')
+	if err != nil || strings.TrimSpace(answer) != name {
+		return errors.New("発行を中止しました")
+	}
+	if err := s.Check(); err != nil {
+		return err
+	}
+	line, err := s.Sign(spec)
+	if err != nil {
+		return err
+	}
+	if err := spec.Verify(line); err != nil {
+		return err
+	}
+	body, code := s.plane(target, "", key, line)
+	// Exit 3 is a definitive conflict. Closing would destroy someone else's grant.
+	if code == 3 {
+		return errors.New("別の発行の印があります。list で確認してください")
+	}
+	var result issued
+	if code != 0 || json.Unmarshal(body, &result, json.RejectUnknownMembers(true)) != nil ||
+		!tokenPattern.MatchString(result.Token) || result.TokenID == "" ||
+		!result.Expires.After(time.Now()) || result.Expires.After(time.Now().Add(duration+5*time.Minute)) {
+		return errors.Join(errors.New("発行結果を確認できません。再発行せず閉鎖を試みました"), s.close(p))
+	}
+	if !s.patch(p, []byte(result.Token), false) {
+		return errors.Join(errors.New("書き込み結果を確認できません。閉鎖を試みました"), s.close(p))
+	}
+	s.notify()
+	marks, err = s.show()
+	if err != nil {
+		return errors.Join(err, errors.New("渡ったものとして revoke してください"))
+	}
+	for _, m := range marks {
+		if m.matches(p) && m.ID == id {
+			_, err := fmt.Fprintf(s.Out, "渡した: %s %s %s 期限 %s context %s\n", id, p.Agent, name, result.Expires.Local().Format(time.RFC3339), p.Context)
+			return err
+		}
+	}
+	return errors.New("渡している間に閉じられた。list で確認してください")
+}

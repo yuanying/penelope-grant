@@ -20,6 +20,7 @@ type Spec struct {
 	ID         string
 	Principals []string
 	Source     string
+	Command    string `json:",omitempty"`
 	PublicKey  string
 	CA         string
 	From       time.Time
@@ -48,7 +49,13 @@ func (k Keygen) Sign(s Spec) (string, error) {
 	// Absolute epoch seconds avoid locale, DST, and a moving relative deadline.
 	args = append(args, "-s", k.Key, "-I", s.ID, "-n", strings.Join(s.Principals, ","),
 		"-V", fmt.Sprintf("0x%x:0x%x", s.From.Unix(), s.Before.Unix()),
-		"-O", "clear", "-O", "permit-pty", "-O", "source-address="+s.Source, path+".pub")
+		"-O", "clear")
+	if s.Command != "" {
+		args = append(args, "-O", "force-command="+s.Command)
+	} else {
+		args = append(args, "-O", "permit-pty", "-O", "source-address="+s.Source)
+	}
+	args = append(args, path+".pub")
 	cmd := exec.Command("/usr/bin/ssh-keygen", args...)
 	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK=")
 	// Output captures a bounded stderr excerpt on command failure, without
@@ -81,16 +88,21 @@ func (s Spec) Verify(line string) error {
 	if err != nil {
 		return err
 	}
+	critical := map[string]string{"source-address": s.Source}
+	extensions := map[string]string{"permit-pty": ""}
+	if s.Command != "" {
+		critical = map[string]string{"force-command": s.Command}
+		extensions = nil
+	}
 	c, ok := key.(*ssh.Certificate)
 	if !ok || c.CertType != ssh.UserCert || c.KeyId != s.ID || c.Serial != 0 || len(c.Reserved) != 0 ||
 		string(ssh.MarshalAuthorizedKey(c.Key)) != s.PublicKey+"\n" ||
 		string(ssh.MarshalAuthorizedKey(c.SignatureKey)) != s.CA+"\n" ||
 		len(s.Principals) == 0 || !slices.Equal(c.ValidPrincipals, s.Principals) ||
 		c.ValidAfter != uint64(s.From.Unix()) || c.ValidBefore != uint64(s.Before.Unix()) ||
-		!maps.Equal(c.CriticalOptions, map[string]string{"source-address": s.Source}) ||
-		!maps.Equal(c.Extensions, map[string]string{"permit-pty": ""}) {
+		!maps.Equal(c.CriticalOptions, critical) || !maps.Equal(c.Extensions, extensions) {
 		return errors.New("証明書が確認した内容と一致しません")
 	}
-	checker := ssh.CertChecker{SupportedCriticalOptions: []string{"source-address"}}
+	checker := ssh.CertChecker{SupportedCriticalOptions: []string{"source-address", "force-command"}}
 	return checker.CheckCert(s.Principals[0], c)
 }
