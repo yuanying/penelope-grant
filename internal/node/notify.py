@@ -104,6 +104,9 @@ class Outbox:
         if match:
             address, port, fingerprint, key_id = match.groups()
             details = f'from={address} port={port} id={key_id} {fingerprint}'
+            ca = re.fullmatch(r'\d+\) CA ([A-Z0-9-]+ SHA256:[A-Za-z0-9+/]+)', message[match.end():])
+            if ca:
+                details += f' ca={ca[1]}'
         else:
             details = 'details=unparsed ノードの journal を確認してください'
         when = timestamp(int(entry['__REALTIME_TIMESTAMP']) / 1000000)
