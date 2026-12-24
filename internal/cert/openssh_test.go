@@ -58,4 +58,17 @@ func TestOpenSSHSignsExactlyReviewedScope(t *testing.T) {
 	if s.Verify(line) == nil {
 		t.Fatal("accepted extra principal")
 	}
+	s.Source, s.Command = "", "issue iris repair 3600 mac-20260101-abcd"
+	s.Principals = []string{"kube-issuer:demo"}
+	line, err = (cert.Keygen{Key: path}).Sign(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Verify(line); err != nil {
+		t.Fatal(err)
+	}
+	s.Command += "0"
+	if s.Verify(line) == nil {
+		t.Fatal("accepted a different forced command")
+	}
 }

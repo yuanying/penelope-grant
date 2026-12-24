@@ -16,6 +16,7 @@ import (
 	"github.com/yuanying/penelope-grant/internal/checkout"
 	"github.com/yuanying/penelope-grant/internal/config"
 	"github.com/yuanying/penelope-grant/internal/grant"
+	"github.com/yuanying/penelope-grant/internal/kube"
 	"github.com/yuanying/penelope-grant/internal/node"
 	"github.com/yuanying/penelope-grant/internal/receipt"
 	"golang.org/x/crypto/ssh"
@@ -37,10 +38,10 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("penelope-grant", flag.ContinueOnError)
 	dir := flags.String("config", "", "設定リポジトリのルート（必須）")
 	agent := flags.String("agent", "", "住人名（複数なら必須）")
-	label := flags.String("ca", "", "この Mac の CA ラベル（grant のみ）")
+	label := flags.String("ca", "", "この Mac の CA ラベル（grant・kube のみ）")
 	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | deploy-issuer 対象 | undeploy-issuer 対象 | revoke ID | revoke --all [対象…]")
+		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | deploy-issuer 対象 | undeploy-issuer 対象 | kube 権限 --to 住人 [--for 1h] [--plane 対象] | revoke ID | revoke --kube 権限 --to 住人 | revoke --all [対象…]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -58,8 +59,18 @@ func run(args []string) error {
 		fmt.Println("コードの checkout（ビルド時と相違）", code)
 	}
 	nodeOp := node.ValidArgs(flags.Args())
-	validOp := nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
-	if *dir == "" || !validOp || op != "grant" && (*label != "" || *minutes != 0) {
+	namedKube := op == "kube" || op == "revoke" && id == "--kube"
+	var k kubeArgs
+	if namedKube {
+		k, err = parseKube(flags.Args(), *agent)
+		if err != nil {
+			flags.Usage()
+			return err
+		}
+		*agent = k.to
+	}
+	validOp := namedKube || nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
+	if *dir == "" || !validOp || op != "grant" && (*minutes != 0 || op != "kube" && *label != "") {
 		flags.Usage()
 		return errors.New("引数を確認してください")
 	}
@@ -81,9 +92,17 @@ func run(args []string) error {
 		fp := ssh.FingerprintSHA256(key)
 		fmt.Printf("CA %s %s %s\n", ca.Label, fp, cert.Expiry(rows, fp, time.Now()))
 	}
+	ks := kube.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Out: os.Stdout}
+	if op == "revoke" && strings.HasPrefix(id, "mac-") && cfg.Kube != nil {
+		return ks.ByID(id, cfg.Agents, *agent)
+	}
 	a, err := cfg.Select(*agent)
 	if err != nil {
 		return err
+	}
+	ks.Agent = a
+	if namedKube && op == "revoke" {
+		return ks.Revoke(k.permission)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -113,11 +132,15 @@ func run(args []string) error {
 				return value, errors.Join(err, newlineErr)
 			}
 		}
-		return n.Run(flags.Args())
+		err := n.Run(flags.Args())
+		if op == "revoke" && id == "--all" {
+			return errors.Join(err, ks.RevokeAll())
+		}
+		return err
 	}
 	switch op {
 	case "list":
-		return s.List()
+		return errors.Join(s.List(), ks.List())
 	case "deny":
 		if err := s.Deny(id); err != nil {
 			return err
@@ -164,5 +187,9 @@ func run(args []string) error {
 	}
 	s.In, s.Out = tty, tty
 	s.Sign = cert.Keygen{Key: keyPath, Provider: "/usr/lib/ssh-keychain.dylib"}.Sign
+	if op == "kube" {
+		ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA.PublicKey, s.Check, s.Sign
+		return ks.Grant(k.permission, k.duration, k.plane)
+	}
 	return s.Grant(id, *minutes)
 }
