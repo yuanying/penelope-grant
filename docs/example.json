@@ -40,5 +40,22 @@
         }
       ]
     }
-  ]
+  ],
+  "kube": {
+    "cluster": "demo",
+    "control_plane": ["alpha"],
+    "namespace": "windows",
+    "server": "192.0.2.10",
+    "port": 6443,
+    "permissions": [
+      {
+        "agent": "iris",
+        "name": "repair",
+        "secret": "iris-windows",
+        "context": "demo-repair",
+        "description": "作業用の設定を変更する。",
+        "after_close": "設定を元の値に戻したか確認する。"
+      }
+    ]
+  }
 }

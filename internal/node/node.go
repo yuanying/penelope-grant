@@ -16,6 +16,8 @@ import (
 )
 
 type Session struct {
+	Kube        *config.Kube
+	Planes      []config.Target
 	Agent       config.Agent
 	CAs         []config.CA
 	Store       receipt.Store
@@ -27,6 +29,8 @@ type Session struct {
 }
 
 type request struct {
+	Kube                                   *config.Kube
+	Issuer                                 string
 	Op, Agent, User, Admin, Target, Source string
 	CAs                                    []string
 	Key                                    string
@@ -42,7 +46,7 @@ func ValidArgs(args []string) bool {
 	switch args[0] {
 	case "deploy":
 		return config.ValidName(args[1]) && (len(args) == 2 || len(args) == 3 && args[2] == "--rotate-webhook")
-	case "undeploy", "notify-test":
+	case "undeploy", "notify-test", "deploy-issuer", "undeploy-issuer":
 		return len(args) == 2 && config.ValidName(args[1])
 	case "revoke":
 		if args[1] != "--all" {
@@ -68,6 +72,16 @@ func (s Session) Run(args []string) error {
 	req := request{Op: args[0], Agent: s.Agent.Name, User: s.Agent.User}
 	for _, ca := range s.CAs {
 		req.CAs = append(req.CAs, ca.PublicKey)
+	}
+	if strings.HasSuffix(req.Op, "-issuer") {
+		for _, t := range s.Planes {
+			if t.Name == args[1] {
+				req.Op = strings.TrimSuffix(req.Op, "-issuer")
+				req.Issuer = issuer
+				return s.issuer(t, req)
+			}
+		}
+		return errors.New("発行役は登録済みの control plane にだけ配布できます")
 	}
 	names := args[1:]
 	if req.Op == "deploy" {
@@ -116,6 +130,20 @@ func (s Session) Run(args []string) error {
 			closed[name] = true
 		}
 	}
+	if req.Op == "all" {
+		for _, t := range s.Planes {
+			if len(args) > 2 && !slices.Contains(names, t.Name) {
+				continue
+			}
+			if err := s.issuer(t, req); err != nil {
+				_, printErr := fmt.Fprintf(s.Out, "%s 発行の口: 閉じられない %q\n", t.Name, err.Error())
+				result = errors.Join(result, printErr, fmt.Errorf("%s 発行の口: %w", t.Name, err))
+			} else {
+				_, printErr := fmt.Fprintf(s.Out, "%s 発行の口: 閉じた\n", t.Name)
+				result = errors.Join(result, printErr)
+			}
+		}
+	}
 	for _, r := range records {
 		if _, err := s.hosts(r); err != nil {
 			result = errors.Join(result, err)
@@ -128,6 +156,13 @@ func (s Session) Run(args []string) error {
 		result = errors.Join(result, s.Store.Save(r, false))
 	}
 	return result
+}
+
+func (s Session) issuer(t config.Target, req request) error {
+	req.Agent, req.User, req.Target = "kube-issuer", config.IssuerUser, s.Kube.Cluster
+	req.Admin, req.Kube = t.Admin, s.Kube
+	req.Source, _, _ = strings.Cut(t.Source, "/")
+	return s.remote(t, req)
 }
 
 func (s Session) target(name string) (config.Target, error) {

@@ -14,7 +14,7 @@ sudo ip addr add 192.0.2.2/32 dev lo
 # Route the webhook exclusively to a local TLS server on this disposable VM.
 echo '192.0.2.2 hooks.slack.com' | sudo tee -a /etc/hosts >/dev/null
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
-    -subj /CN=hooks.slack.com -addext subjectAltName=DNS:hooks.slack.com \
+    -subj /CN=hooks.slack.com -addext subjectAltName=DNS:hooks.slack.com,IP:192.0.2.2 \
     -keyout sink.key -out sink.crt
 sudo install -m 0644 sink.crt /usr/local/share/ca-certificates/test-sink.crt
 sudo update-ca-certificates

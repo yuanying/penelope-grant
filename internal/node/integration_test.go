@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yuanying/penelope-grant/internal/config"
 	"github.com/yuanying/penelope-grant/internal/receipt"
 )
 
@@ -45,6 +46,11 @@ func TestRealNode(t *testing.T) {
 	failed := make(chan struct{}, 1)
 	messages := make(chan string, 32)
 	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/namespaces/lab/secrets/iris-repair" && req.Method == "GET" && req.Header.Get("Authorization") == "Bearer fake.issuer.credential" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"reason":"NotFound","details":{"kind":"secrets","name":"iris-repair"}}`))
+			return
+		}
 		var body struct{ Text string }
 		if req.Method != "POST" || req.URL.Path != "/services/example/channel/fake-token" || json.NewDecoder(req.Body).Decode(&body) != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -98,7 +104,7 @@ func TestRealNode(t *testing.T) {
 		t.Helper()
 		s.In = strings.NewReader("alpha\n")
 		err := s.Run(args)
-		if strings.Contains(s.Out.(*bytes.Buffer).String(), "fake-token") {
+		if strings.Contains(s.Out.(*bytes.Buffer).String(), "fake-token") || strings.Contains(s.Out.(*bytes.Buffer).String(), "fake.issuer.credential") {
 			t.Fatal("webhook disclosed")
 		}
 		t.Log(s.Out.(*bytes.Buffer).String())
@@ -141,6 +147,20 @@ func TestRealNode(t *testing.T) {
 	}
 	run("sudo", "rm", conflict)
 	must("deploy", "alpha")
+	s.Kube = &config.Kube{Cluster: "demo", ControlPlane: []string{"alpha"}, Namespace: "lab", Server: "192.0.2.2", Port: 443, Permissions: []config.Permission{{Agent: "iris", Name: "repair"}}}
+	s.Planes = []config.Target{*target}
+	must("deploy-issuer", "alpha")
+	const program = "/etc/ssh/penelope-grant/penelope-issuer/issuer"
+	run("sudo", "install", "-D", "-m", "644", dir+"/sink.crt", "/etc/kubernetes/pki/ca.crt")
+	provision := exec.Command("sudo", program, "install")
+	provision.Stdin = strings.NewReader("fake.issuer.credential")
+	if out, err := provision.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatal("issuer credential installation failed or produced output")
+	}
+	must("deploy-issuer", "alpha")
+	if run("sudo", program, "show") != "[]" {
+		t.Fatal("expected no markers")
+	}
 	s.ReadWebhook = func() ([]byte, error) { return []byte("invalid-fake-token"), nil }
 	if err := change("deploy", "alpha", "--rotate-webhook"); err == nil || strings.Contains(err.Error(), "fake-token") {
 		t.Fatal("accepted or exposed an invalid replacement")
@@ -160,12 +180,18 @@ func TestRealNode(t *testing.T) {
 			t.Fatalf("expected denial: %s %v", out, err)
 		}
 	}
+	sign("kube-issuer:demo", "-1m:+1h")
+	deny(s.Agent.User)
+	if err := ssh("penelope-issuer", target.Address, "show").Run(); err == nil || err.(*exec.ExitError).ExitCode() != 2 {
+		t.Fatal("issuer login must reach only the restricted shell")
+	}
 	sign("iris:beta", "-1m:+1h")
 	deny(s.Agent.User)
 	sign("iris:alpha", "-2h:-1h")
 	deny(s.Agent.User)
 	sign("iris:alpha", "-1m:+1h")
 	deny(target.Admin)
+	deny("penelope-issuer")
 	pidFile := "/run/testresident.pid"
 	cmd := ssh(s.Agent.User, target.Address, "sudo -n sh -c 'nohup sleep 600 </dev/null >/dev/null 2>&1 & echo $! > "+pidFile+"'")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -259,6 +285,13 @@ func TestRealNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	deny(s.Agent.User)
+	sign("kube-issuer:demo", "-1m:+1h")
+	deny("penelope-issuer")
+	must("undeploy-issuer", "alpha")
+	if exec.Command("sudo", "test", "-e", "/etc/ssh/penelope-grant/penelope-issuer/credential").Run() == nil {
+		t.Fatal("issuer credential survived undeploy")
+	}
+	s.Kube, s.Planes = nil, nil
 	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/fresh")
 	s.CAs[0].PublicKey = run("ssh-keygen", "-y", "-f", dir+"/fresh")
 	must("deploy", "alpha")

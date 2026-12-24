@@ -50,7 +50,7 @@ cd ~/src/penelope-grant
 
 ### 3. 設定を書く
 
-[架空の完全な JSON 例](docs/example.json) を参照し、`$cfg/grant.json` を作って非公開側でレビューし、コミットします。**例の公開鍵をそのまま信用しないでください。** 全項目が必須です。未知の項目、重複したキー、空の表、型の違いはエラーです。
+[架空の完全な JSON 例](docs/example.json) を参照し、`$cfg/grant.json` を作って非公開側でレビューし、コミットします。**例の公開鍵をそのまま信用しないでください。** トップレベルの `kube` だけ省略できます。未知の項目、重複したキー、空の表、型の違いはエラーです。
 
 | 場所 | 書く内容 |
 | --- | --- |
@@ -68,6 +68,12 @@ cd ~/src/penelope-grant
 ssh -T -a -S none -o StrictHostKeyChecking=yes admin@192.0.2.1 \
   sudo -n k3s kubectl --context=default -n lab exec -i helper-0 -c backend -- penelope-access list
 ```
+
+**両方の Mac でコードを更新・ビルドしてから** `kube` を追加します。古い版は未知の欄を断り、緊急の取り消しもできなくなるためです。住人名 `kube-issuer` と `penelope-issuer`、ログイン名 `penelope-issuer` は予約です。
+
+- `kube.cluster` はクラスタ名、`control_plane` は登録済み対象名の配列（発行に使う順）。同じ名前の管理用 SSH 接続先・ホスト鍵は住人間で揃えます。発行役のために住人の SSH 対象を増やさないでください。
+- `server` と `port` は API server の IP と HTTPS ポート。`namespace` は発行専用の名前空間です。
+- `permissions[]` は `agent` と `name`（権限名、40 文字以内）の表です。`<agent>-<name>` を ServiceAccount と印（空の Secret）の共通名にし、重複を断ります。届け先は住人の取り寄せ先の名前空間にある `secret` のキー `name`。`context` は利用時の名前、`description` と `after_close` は権限の説明と閉じた後の確認事項です。申請の `kinds` は変えません。
 
 ### 4. Slack の通知先を用意する
 
@@ -121,6 +127,44 @@ Slack Incoming Webhook URL（非表示）:
 ```
 
 開発者向けの `make test-node` は使い捨ての GitHub ホストランナー専用です。実際の sshd 設定とユーザーを変更するので、手元や運用中のホストでは実行しません。
+
+### 6. 必要な場合だけ、発行の口を配る
+
+先に API 側で、上の表に対応する身元、印の作成と対象名限定の取得・削除、対象の TokenRequest だけを許す発行役を用意します。Admission でも印の名前と空の中身、更新禁止、同名 Secret の UID への結び付け、8 時間の上限を強制してください。API の監査に Secret と TokenRequest の本文を残さず、sudo の入出力記録、シェルのトレース、端末の記録は切ります。
+
+control plane で上の住人用の配布・接続確認を済ませ、**1 台ずつ**次を実行します。住人と同じ `/etc/ssh` のロック、差分確認、`sshd -t` と実効設定検査、管理用 SSH の再接続と失敗時の取り消しを使います。
+
+```sh
+"$pg" --config "$cfg" --agent iris deploy-issuer alpha
+```
+
+`penelope-issuer` は sudo なし、転送・TTY なしで、ログインシェルは `/etc/ssh/penelope-grant/penelope-issuer/issuer` です。同じ CA でも principal は `kube-issuer:demo` だけを通します。Python 3.10 以降と、専用ユーザーが読める `/etc/kubernetes/pki/ca.crt`、設定 IP を SAN に持つ API 証明書が必要です。
+
+初回と資格の交換時に、**各 control plane 上で**本人の管理用 SSH から次のように登録します。例の名前を置き換えてください。資格は Mac に持ち帰らず、パイプから直接専用ファイル（所有者だけ読み取り可）へ渡します。交換途中で失敗したら発行できないため再登録します。
+
+```sh
+set -o pipefail
+program=/etc/ssh/penelope-grant/penelope-issuer/issuer
+sudo -n kubectl --kubeconfig=/etc/kubernetes/admin.conf -n windows get secret issuer-token -o jsonpath='{.data.token}' |
+  base64 -d | sudo -n "$program" install
+sudo -n "$program" show
+```
+
+撤去は全ての印を閉じてから `"$pg" --config "$cfg" --agent iris undeploy-issuer alpha`。資格ファイルも消し、失効一覧は残します。設定から対象・権限を外す前に旧設定で作業します。
+
+**CA 漏洩時**の `revoke --all` は住人のほか発行の口にも設定・配布済みの CA を失効登録し接続を切ります。対象省略時は全 control plane、指定時は該当する台だけです。未配布・到達不能・更新失敗は閉鎖未確認です。再配布でも失効は戻りません。CA 交換時は発行の口も配り直します。**既発行の token はこれだけでは失効しません。** 現段階では Mac 側の kube の操作は未実装なので、本人が下記の revoke で各印も閉じます。発行役自体の漏洩なら発行用の ServiceAccount と資格の Secret を作り直し、渡した側の ServiceAccount も作り直します。
+
+#### 発行役の呼び出し規約
+
+標準出力は次の JSON 1 行だけです。期限は UTC の RFC 3339。失敗時は終了 4 以外に JSON はありません。値を画面に出す試し打ちはしないでください。
+
+| 呼び出し | 終了と出力 |
+| --- | --- |
+| 証明書の critical option `force-command` に `issue iris repair 3600 mac-20260101-abcd` を指定（sshd から `-c` と命令 1 引数） | 0: `{"token":"…","expires":"…","token_id":"…"}`。API の実期限と JWT の jti。3: 既に印あり、発行なし |
+| 本人の SSH から `sudo -n "$program" show` | 0: `[{"agent":"iris","permission":"repair","id":"mac-20260101-abcd","expires":"…"}]`。全登録組を個別に GET。空なら `[]`。期限は作成時の予定で実期限と数秒ずれることがあり、期限後も印は残る |
+| 同じく `sudo -n "$program" revoke iris repair` | 0: `{"closed":true}`。削除（既に無くても続行）から 30 秒後に無いことを確認。4: 印あり、show の要素 1 件を返す。別の発行を消さずに止める |
+
+命令は ASCII 空白 1 個で区切り、秒は 600〜28800（既定は呼び出し側で 3600）、ID は `[a-z0-9-]{1,40}`。2 は入力・整合性の拒否、1 は API などのエラー。シグナル終了、通信断、出力不正も結果不明です。発行は全体 20 秒、各 API 要求は 5 秒で打ち切り、再試行・別の台での再発行はしません。発行結果不明なら印を閉じてください。閉鎖は終了 0 と成功 JSON の両方が必要です。API の認証キャッシュには遅れがあり、即時の無効化は保証しません。
 
 ## ふだんの使い方
 
