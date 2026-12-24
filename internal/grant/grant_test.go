@@ -45,11 +45,13 @@ func session(t *testing.T) (grant.Session, access.Request, *bytes.Buffer) {
 }
 
 func TestRejectOutOfScopeWithoutSigning(t *testing.T) {
-	for _, bad := range []string{"unknown", "single", "other group", "longer", "dirty", "cancel"} {
+	for _, bad := range []string{"CA key", "unknown", "single", "other group", "longer", "dirty", "cancel"} {
 		t.Run(bad, func(t *testing.T) {
 			s, r, _ := session(t)
 			minutes := 0
 			switch bad {
+			case "CA key":
+				s.CAs = []config.CA{s.CA, {PublicKey: r.SSH.PublicKey}}
 			case "unknown":
 				r.SSH.Targets = []string{"unknown"}
 			case "single", "other group":
@@ -149,6 +151,19 @@ func TestConfirmOnlyMatchingDeliveryAndNeverResign(t *testing.T) {
 				t.Fatal("lost uncertain grant while offline")
 			}
 		}
+	}
+}
+
+func TestFailedUnlockLeavesNoReceipt(t *testing.T) {
+	s, r, _ := session(t)
+	s.Call = func(string, string, []byte) ([]byte, error) { return json.Marshal(r) }
+	failed := errors.New("locked")
+	s.Unlock = func() error { return failed }
+	if err := s.Grant(r.ID, 0); !errors.Is(err, failed) {
+		t.Fatal(err)
+	}
+	if _, err := s.Store.Read(r.Agent, r.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
 }
 

@@ -3,6 +3,11 @@
     {
       "label": "demo",
       "public_key": "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfUAAAAIc3NoOmRlbW8="
+    },
+    {
+      "label": "portable",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINcuSuXvOApSl1Gh8NuvSnoT5zlbWnfZZQI6xbCTeUx0",
+      "expires": "2027-12-24"
     }
   ],
   "agents": [

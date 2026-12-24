@@ -20,14 +20,16 @@ import (
 )
 
 type Session struct {
-	Agent config.Agent
-	CA    config.CA
-	Store receipt.Store
-	In    io.Reader
-	Out   io.Writer
-	Call  func(op, id string, input []byte) ([]byte, error)
-	Check func() error
-	Sign  func(cert.Spec) (string, error)
+	Agent  config.Agent
+	CA     config.CA
+	CAs    []config.CA
+	Unlock func() error
+	Store  receipt.Store
+	In     io.Reader
+	Out    io.Writer
+	Call   func(op, id string, input []byte) ([]byte, error)
+	Check  func() error
+	Sign   func(cert.Spec) (string, error)
 }
 
 func (s Session) List() error {
@@ -118,6 +120,9 @@ func (s Session) Grant(id string, minutes int) error {
 	if err != nil {
 		return err
 	}
+	if err := config.CheckRequestKey(s.CAs, r.SSH.PublicKey); err != nil {
+		return err
+	}
 	if minutes == 0 {
 		minutes = min(120, r.Minutes)
 	}
@@ -142,6 +147,11 @@ func (s Session) Grant(id string, minutes int) error {
 	}
 	if err := s.confirm(r, p, targets, minutes); err != nil {
 		return err
+	}
+	if s.Unlock != nil {
+		if err := s.Unlock(); err != nil {
+			return err
+		}
 	}
 	// A checkout or the request can change while the prompt is open.
 	if err := s.Check(); err != nil {

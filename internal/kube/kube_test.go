@@ -32,6 +32,7 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 		"plane":                  "show probe issue write show",
 		"plane denied":           "show probe",
 		"probe failed":           "show probe",
+		"locked":                 "show probe",
 		"unknown":                "show probe issue close clean notify",
 		"invalid token":          "show probe issue close clean notify",
 		"patch failed":           "show probe issue write close clean notify",
@@ -56,6 +57,9 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.CA = config.CA{Label: "demo", PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(ca.PublicKey())))}
+			if mode == "locked" {
+				s.Unlock = func() error { return fmt.Errorf("locked") }
+			}
 			var id string
 			s.Sign = func(p cert.Spec) (string, error) {
 				if mode == "plane denied" {
@@ -70,7 +74,7 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 					}
 				}
 				id = strings.TrimPrefix(p.ID, "kube/iris/")
-				if !strings.HasPrefix(id, "mac-") || p.Command != "issue iris repair 3600 "+id || p.Principals[0] != "kube-issuer:demo" || p.Before.Sub(p.From) != 10*time.Minute {
+				if !strings.HasPrefix(id, "file-") || p.Command != "issue iris repair 3600 "+id || p.Principals[0] != "kube-issuer:demo" || p.Before.Sub(p.From) != 10*time.Minute {
 					t.Fatal("wrong signing scope")
 				}
 				pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(p.PublicKey))

@@ -5,7 +5,26 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestExpiredFileCAStillAllowsLoadingForRevocation(t *testing.T) {
+	data, err := os.ReadFile("../../docs/example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := strings.Replace(string(data), `"cas": [`, `"cas": [{"label":"old","public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g","expires":"2000-02-29"},`, 1)
+	cfg, err := config.Decode([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if until := cfg.CAs[0].Until(); !until.Equal(time.Date(2000, 3, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatal(until)
+	}
+	if _, err := config.Decode([]byte(strings.Replace(raw, "2000-02-29", "2001-02-29", 1))); err == nil {
+		t.Fatal("invalid expiry")
+	}
+}
 
 func TestRejectUnsafeConfig(t *testing.T) {
 	data, err := os.ReadFile("../../docs/example.json")
@@ -16,6 +35,8 @@ func TestRejectUnsafeConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, pair := range map[string][2]string{
+		"null expiry on Mac":        {`"label": "demo"`, `"label": "demo", "expires": null`},
+		"Mac expiry":                {`"label": "demo"`, `"label": "demo", "expires": "2027-01-01"`},
 		"issuer principal":          {"\"iris\"", "\"kube-issuer\""},
 		"issuer account":            {`"operator"`, `"penelope-issuer"`},
 		"issuer name":               {`"iris"`, `"penelope-issuer"`},
@@ -33,7 +54,7 @@ func TestRejectUnsafeConfig(t *testing.T) {
 		"root":                      {`"operator"`, `"root"`},
 		"admin":                     {`"operator"`, `"ubuntu"`},
 		"owner":                     {`"operator"`, `"yuanying"`},
-		"wrong CA type":             {"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfUAAAAIc3NoOmRlbW8=", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g"},
+		"file CA without expiry":    {"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfUAAAAIc3NoOmRlbW8=", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g"},
 		"non-canonical CIDR":        {"192.0.2.1/32", "192.0.2.1/24"},
 		"wrong host key":            {"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g", "ssh-ed25519 invalid"},
 	} {
