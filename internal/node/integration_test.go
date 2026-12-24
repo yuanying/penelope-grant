@@ -151,6 +151,10 @@ func TestRealNode(t *testing.T) {
 	s.Planes = []config.Target{*target}
 	must("deploy-issuer", "alpha")
 	const program = "/etc/ssh/penelope-grant/penelope-issuer/issuer"
+	const kubeconfig = "/etc/ssh/penelope-grant/penelope-issuer/kubeconfig"
+	if run("sudo", "stat", "-c", "%u:%a", kubeconfig) != "0:600" {
+		t.Fatal("kubeconfig must be root-only")
+	}
 	run("sudo", "install", "-D", "-m", "644", dir+"/sink.crt", "/etc/kubernetes/pki/ca.crt")
 	provision := exec.Command("sudo", program, "install")
 	provision.Stdin = strings.NewReader("fake.issuer.credential")
@@ -288,6 +292,7 @@ func TestRealNode(t *testing.T) {
 	sign("kube-issuer:demo", "-1m:+1h")
 	deny("penelope-issuer")
 	must("undeploy-issuer", "alpha")
+	run("sudo", "test", "!", "-e", kubeconfig)
 	if exec.Command("sudo", "test", "-e", "/etc/ssh/penelope-grant/penelope-issuer/credential").Run() == nil {
 		t.Fatal("issuer credential survived undeploy")
 	}

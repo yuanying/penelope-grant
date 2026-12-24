@@ -72,7 +72,7 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 			return fmt.Errorf("閉じていない印があります。先に revoke: %s 期限 %s", m.ID, m.Expires.Local().Format(time.RFC3339))
 		}
 	}
-	if !s.patch(p, nil, true) {
+	if !s.patch(target, p, nil, true) {
 		return errors.New("届け先の Secret への書き込みを確認できません")
 	}
 	pub, key, err := disposable()
@@ -90,14 +90,25 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 		From: now.Add(-5 * time.Minute), Before: now.Add(5 * time.Minute),
 		Command: fmt.Sprintf("issue %s %s %d %s", p.Agent, name, duration/time.Second, id),
 	}
+	for _, m := range marks {
+		if m.Permission == name {
+			if _, err := fmt.Fprintf(s.Out, "閉じていない: %s %s 期限 %s\n", m.Agent, name, m.Expires.Local().Format(time.RFC3339)); err != nil {
+				return err
+			}
+		}
+	}
 	a := s.Agent
+	pod := ""
+	if a.Pod != "" {
+		pod = "、Pod " + a.Pod
+	}
 	if _, err := fmt.Fprintf(s.Out, "%s %s → %s / %s (%s)\n%s\n"+
 		"発行先 %s / %s、期間 %s（期限の目安 %s）\n"+
-		"届け先 %s %s/Secret %s キー %s、Pod %s\n"+
+		"届け先 %s %s/Secret %s キー %s%s\n"+
 		"署名: %s %s %s（%s から %s）\n許す場合だけ権限名 %s を入力: ",
 		id, p.Agent, s.Kube.Cluster, name, p.Context, p.Description,
 		target.Name, target.Address, duration, now.Add(duration).Format(time.RFC3339),
-		a.Destination, a.Namespace, p.Secret, name, a.Pod,
+		s.destination(target), a.Namespace, p.Secret, name, pod,
 		spec.Principals[0], spec.Command, ssh.FingerprintSHA256(pub), spec.From.Format(time.RFC3339), spec.Before.Format(time.RFC3339), name); err != nil {
 		return err
 	}
@@ -115,7 +126,7 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 	if err := spec.Verify(line); err != nil {
 		return err
 	}
-	body, code := s.plane(target, "", key, line)
+	body, code := s.plane(target, "", nil, key, line)
 	// Exit 3 is a definitive conflict. Closing would destroy someone else's grant.
 	if code == 3 {
 		return errors.New("別の発行の印があります。list で確認してください")
@@ -126,10 +137,10 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 		!result.Expires.After(time.Now()) || result.Expires.After(time.Now().Add(duration+5*time.Minute)) {
 		return errors.Join(errors.New("発行結果を確認できません。再発行せず閉鎖を試みました"), s.close(p))
 	}
-	if !s.patch(p, []byte(result.Token), false) {
+	if !s.patch(target, p, []byte(result.Token), false) {
 		return errors.Join(errors.New("書き込み結果を確認できません。閉鎖を試みました"), s.close(p))
 	}
-	s.notify()
+	s.notify(target)
 	marks, err = s.show()
 	if err != nil {
 		return errors.Join(err, errors.New("渡ったものとして revoke してください"))

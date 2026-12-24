@@ -39,6 +39,17 @@
           ]
         }
       ]
+    },
+    {
+      "name": "jade",
+      "kinds": [],
+      "namespace": "lab",
+      "kubectl": [
+        "sudo",
+        "-n",
+        "/opt/bin/kubectl",
+        "--kubeconfig=/etc/ssh/penelope-grant/penelope-issuer/kubeconfig"
+      ]
     }
   ],
   "kube": {
@@ -52,6 +63,14 @@
         "agent": "iris",
         "name": "repair",
         "secret": "iris-windows",
+        "context": "demo-repair",
+        "description": "作業用の設定を変更する。",
+        "after_close": "設定を元の値に戻したか確認する。"
+      },
+      {
+        "agent": "jade",
+        "name": "repair",
+        "secret": "jade-windows",
         "context": "demo-repair",
         "description": "作業用の設定を変更する。",
         "after_close": "設定を元の値に戻したか確認する。"

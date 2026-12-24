@@ -104,6 +104,19 @@ func run(args []string) error {
 	if namedKube && op == "revoke" {
 		return ks.Revoke(k.permission)
 	}
+	if !a.SSH() {
+		switch op {
+		case "list":
+			return ks.List()
+		case "kube", "deploy-issuer", "undeploy-issuer":
+		case "revoke":
+			if id != "--all" {
+				return errors.New("ssh を受けない住人の申請は取り消せません")
+			}
+		default:
+			return fmt.Errorf("ssh を受けない住人には %s を使えません", op)
+		}
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -132,11 +145,10 @@ func run(args []string) error {
 				return value, errors.Join(err, newlineErr)
 			}
 		}
-		err := n.Run(flags.Args())
 		if op == "revoke" && id == "--all" {
-			return errors.Join(err, ks.RevokeAll())
+			return revokeAll(a, cfg.Agents, func() error { return n.Run(flags.Args()) }, ks.RevokeAll)
 		}
-		return err
+		return n.Run(flags.Args())
 	}
 	switch op {
 	case "list":
@@ -192,4 +204,16 @@ func run(args []string) error {
 		return ks.Grant(k.permission, k.duration, k.plane)
 	}
 	return s.Grant(id, *minutes)
+}
+
+func revokeAll(selected config.Agent, agents []config.Agent, nodes func() error, markers func([]config.Agent) error) error {
+	err := errors.Join(nodes(), markers(agents))
+	if !selected.SSH() {
+		for _, a := range agents {
+			if a.SSH() {
+				err = errors.Join(err, fmt.Errorf("ノードの ssh は閉じていない。同じ --config で続けて実行: penelope-grant --config $cfg --agent %s revoke --all", a.Name))
+			}
+		}
+	}
+	return err
 }
