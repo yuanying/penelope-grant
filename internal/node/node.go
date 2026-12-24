@@ -110,6 +110,9 @@ func (s Session) Run(args []string) error {
 		} else {
 			var err error
 			names, records, err = s.lookup(args[1], &req)
+			if err == nil {
+				err = config.CheckRequestKey(s.CAs, req.Key)
+			}
 			if err != nil {
 				return fmt.Errorf("失効する鍵と対象を確認できません（revoke --all を検討）: %w", err)
 			}

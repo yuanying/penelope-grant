@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -111,15 +112,21 @@ func run(args []string) error {
 	}
 	rows := cert.Identities()
 	for _, ca := range cfg.CAs {
-		key, err := config.Key(ca.PublicKey, ssh.KeyAlgoSKECDSA256)
+		key, err := config.Key(ca.PublicKey, ssh.KeyAlgoSKECDSA256, ssh.KeyAlgoED25519)
 		if err != nil {
 			return err
 		}
 		fp := ssh.FingerprintSHA256(key)
-		fmt.Printf("CA %s %s %s\n", ca.Label, fp, cert.Expiry(rows, fp, time.Now()))
+		var expiry string
+		if ca.File() {
+			expiry = cert.Remaining(ca.Until(), time.Now())
+		} else {
+			expiry = cert.Expiry(rows, fp, time.Now())
+		}
+		fmt.Printf("CA %s %s %s\n", ca.Label, fp, expiry)
 	}
 	ks := kube.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Out: os.Stdout}
-	if op == "revoke" && strings.HasPrefix(id, "mac-") && cfg.Kube != nil {
+	if op == "revoke" && (strings.HasPrefix(id, "mac-") || strings.HasPrefix(id, "file-")) && cfg.Kube != nil {
 		return ks.ByID(id, cfg.Agents, *agent)
 	}
 	home, homeErr := os.UserHomeDir()
@@ -156,7 +163,7 @@ func run(args []string) error {
 		return homeErr
 	}
 	client := access.Client{Agent: a, SSH: "/usr/bin/ssh"}
-	s := grant.Session{Agent: a, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: store}
+	s := grant.Session{Agent: a, CAs: cfg.CAs, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: store}
 	if nodeOp {
 		n := node.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Agent: a, CAs: cfg.CAs, Call: s.Call, Store: s.Store, Out: os.Stdout}
 		if op != "revoke" {
@@ -203,12 +210,9 @@ func run(args []string) error {
 		return err
 	}
 	var keyPath string
-	s.CA, keyPath, err = selectCA(home, cfg.CAs, label)
+	s.CA, keyPath, err = selectCA(home, cfg.CAs, label, runtime.GOOS)
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" {
-		return errors.New("この Mac に直接ログインした端末から署名してください")
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
@@ -219,15 +223,22 @@ func run(args []string) error {
 		return err
 	}
 	s.In, s.Out = tty, tty
-	s.Sign = cert.Keygen{Key: keyPath, Provider: "/usr/lib/ssh-keychain.dylib"}.Sign
+	if s.CA.File() {
+		file := cert.FileCA{Path: keyPath, PublicKey: s.CA.PublicKey, Until: s.CA.Until(), TTY: tty}
+		defer file.Close()
+		s.Unlock, s.Sign = file.Unlock, file.Sign
+	} else {
+		s.Sign = cert.Keygen{Key: keyPath, Provider: "/usr/lib/ssh-keychain.dylib"}.Sign
+	}
 	if op == "kube" {
+		ks.Unlock = s.Unlock
 		ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA, s.Check, s.Sign
 		return ks.Grant(k.permission, k.duration, k.plane)
 	}
 	return s.Grant(id, *minutes)
 }
 
-func selectCA(home string, cas []config.CA, label string) (config.CA, string, error) {
+func selectCA(home string, cas []config.CA, label, platform string) (config.CA, string, error) {
 	var selected config.CA
 	var keyPath string
 	var labels []string
@@ -235,30 +246,41 @@ func selectCA(home string, cas []config.CA, label string) (config.CA, string, er
 		if label != "" && ca.Label != label {
 			continue
 		}
-		path, err := localCAKey(home, ca)
-		if label != "" {
-			return ca, path, err
+		path, err := localCAKey(home, ca, platform)
+		if label != "" && err != nil {
+			return config.CA{}, "", err
 		}
 		if err == nil {
 			selected, keyPath = ca, path
 			labels = append(labels, ca.Label)
 		}
 	}
-	if label != "" {
-		return config.CA{}, "", errors.New("--ca のラベルが設定にありません")
-	}
 	switch len(labels) {
 	case 0:
+		if label != "" {
+			return config.CA{}, "", errors.New("--ca のラベルが設定にありません")
+		}
 		return config.CA{}, "", errors.New("この端末に CA がありません。鍵の参照と公開鍵を確認してください")
 	case 1:
+		if !selected.File() && strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" {
+			return config.CA{}, "", errors.New("この Mac に直接ログインした端末から署名してください")
+		}
 		return selected, keyPath, nil
 	default:
 		return config.CA{}, "", fmt.Errorf("--ca でラベルを指定してください（候補: %s）", strings.Join(labels, ", "))
 	}
 }
 
-func localCAKey(home string, ca config.CA) (string, error) {
-	path := filepath.Join(home, ".ssh", "id_ecdsa_sk_rk_"+ca.Label)
+func localCAKey(home string, ca config.CA, platform string) (string, error) {
+	var path string
+	switch {
+	case platform == "linux" && ca.File():
+		path = filepath.Join(home, ".config", "penelope-grant", "ca", ca.Label)
+	case platform == "darwin" && strings.HasPrefix(ca.PublicKey, ssh.KeyAlgoSKECDSA256+" "):
+		path = filepath.Join(home, ".ssh", "id_ecdsa_sk_rk_"+ca.Label)
+	default:
+		return "", fmt.Errorf("CA %s はこの OS で使えません", ca.Label)
+	}
 	ref, err := os.Stat(path)
 	if err != nil || !ref.Mode().IsRegular() {
 		return "", fmt.Errorf("CA %s の鍵の参照がありません", ca.Label)

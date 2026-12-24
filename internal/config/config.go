@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/crypto/ssh"
@@ -43,7 +44,45 @@ type Config struct {
 type CA struct {
 	Label     string `json:"label"`
 	PublicKey string `json:"public_key"`
+	Expires   Date   `json:"expires,omitempty"`
 }
+
+// Distinguish an omitted expiry from an explicit empty string or null.
+type Date string
+
+func (d *Date) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if _, err := time.Parse(time.DateOnly, value); err != nil {
+		return err
+	}
+	*d = Date(value)
+	return nil
+}
+
+// Until is exclusive: the entire configured UTC date is usable.
+func (ca CA) Until() time.Time {
+	day, err := time.Parse(time.DateOnly, string(ca.Expires))
+	if err != nil {
+		return time.Time{}
+	}
+	return day.AddDate(0, 0, 1)
+}
+
+// PublicKey has already passed the canonical encoding check in Validate.
+func (ca CA) File() bool { return strings.HasPrefix(ca.PublicKey, ssh.KeyAlgoED25519+" ") }
+
+func CheckRequestKey(cas []CA, key string) error {
+	for _, ca := range cas {
+		if ca.PublicKey == key {
+			return errors.New("申請の鍵が CA と同じです")
+		}
+	}
+	return nil
+}
+
 type Agent struct {
 	Name        string   `json:"name"`
 	User        string   `json:"user"`
@@ -130,8 +169,11 @@ func (c Config) Validate() error {
 	}
 	labels, keys := map[string]bool{}, map[string]bool{}
 	for i, ca := range c.CAs {
-		if _, err := Key(ca.PublicKey, ssh.KeyAlgoSKECDSA256); err != nil || !name.MatchString(ca.Label) || labels[ca.Label] || keys[ca.PublicKey] {
+		if _, err := Key(ca.PublicKey, ssh.KeyAlgoSKECDSA256, ssh.KeyAlgoED25519); err != nil || !name.MatchString(ca.Label) || labels[ca.Label] || keys[ca.PublicKey] {
 			return fmt.Errorf("cas[%d]: ラベルか公開鍵が不正または重複", i)
+		}
+		if ca.File() && ca.Until().IsZero() || !ca.File() && ca.Expires != "" {
+			return fmt.Errorf("cas[%d]: expires (YYYY-MM-DD) はファイルの CA にだけ必須です", i)
 		}
 		labels[ca.Label], keys[ca.PublicKey] = true, true
 	}

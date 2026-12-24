@@ -32,15 +32,30 @@ func fixture(t *testing.T) (Session, receipt.Record) {
 }
 
 func TestRevokeCAClosesOnlyReceiptsSignedByRevokedCA(t *testing.T) {
-	for _, tc := range []struct{ label, want string }{{"demo", "closed"}, {"other", "uncertain"}} {
-		t.Run(tc.label, func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		signer, revoked int
+		want            string
+	}{
+		{"Mac", 0, 0, "closed"},
+		{"another CA", 0, 1, "uncertain"},
+		{"expired file CA", 1, 1, "closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s, r := fixture(t)
-			s.CAs = append(s.CAs, config.CA{Label: "other", PublicKey: "another-key"})
+			s.CAs[1].Expires = "2000-01-01"
+			r.Spec.CA = s.CAs[tc.signer].PublicKey
+			selected := s.CAs[tc.revoked]
 			if err := s.Store.Save(r, true); err != nil {
 				t.Fatal(err)
 			}
-			s.remote = func(config.Target, request) error { return nil }
-			if err := s.RevokeCA([]config.Agent{s.Agent}, tc.label, func([]config.Agent) error { return nil }); err != nil {
+			s.remote = func(_ config.Target, req request) error {
+				if req.Op != "revoke" || req.Key != selected.PublicKey {
+					t.Fatalf("unexpected revocation: %+v", req)
+				}
+				return nil
+			}
+			if err := s.RevokeCA([]config.Agent{s.Agent}, selected.Label, func([]config.Agent) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			saved, err := s.Store.Read(r.Agent, r.ID)
@@ -88,6 +103,18 @@ func TestRevokeCAContinuesThroughAllResidentsAndIssuersBeforeMarkers(t *testing.
 	saved, err := s.Store.Read(r.Agent, r.ID)
 	if err != nil || saved.State != r.State {
 		t.Fatal(saved, err)
+	}
+}
+
+func TestRevokeIDCannotRevokeConfiguredCA(t *testing.T) {
+	s, r := fixture(t)
+	s.CAs = append(s.CAs, config.CA{PublicKey: r.Spec.PublicKey})
+	if err := s.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	s.remote = func(config.Target, request) error { t.Fatal("revoked CA"); return nil }
+	if err := s.Run([]string{"revoke", r.ID}); err == nil {
+		t.Fatal("accepted CA")
 	}
 }
 

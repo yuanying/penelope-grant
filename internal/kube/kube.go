@@ -26,6 +26,7 @@ type Session struct {
 	Out    io.Writer
 	CA     config.CA
 	Check  func() error
+	Unlock func() error
 	Sign   func(cert.Spec) (string, error)
 	run    func(time.Duration, []string, []byte) ([]byte, int)
 }
@@ -82,7 +83,11 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 	now := time.Now()
 	var nonce [12]byte
 	rand.Read(nonce[:])
-	id := fmt.Sprintf("mac-%s-%x", now.Format("20060102"), nonce)
+	prefix := "mac"
+	if s.CA.File() {
+		prefix = "file"
+	}
+	id := fmt.Sprintf("%s-%s-%x", prefix, now.Format("20060102"), nonce)
 	spec := cert.Spec{
 		ID:         "kube/" + p.Agent + "/" + id,
 		Principals: []string{"kube-issuer:" + s.Kube.Cluster},
@@ -116,8 +121,16 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 	if err != nil || strings.TrimSpace(answer) != name {
 		return errors.New("発行を中止しました")
 	}
+	if s.Unlock != nil {
+		if err := s.Unlock(); err != nil {
+			return err
+		}
+	}
 	if err := s.Check(); err != nil {
 		return err
+	}
+	if !time.Now().Before(spec.Before) {
+		return errors.New("確認中に期限を過ぎました")
 	}
 	line, err := s.Sign(spec)
 	if err != nil {
