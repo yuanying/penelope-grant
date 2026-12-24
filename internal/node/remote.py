@@ -291,9 +291,12 @@ class Node:
             self.config = self.root / 'kube.json'
             self.credential = self.root / 'credential'
             self.kubeconfig = self.root / 'kubeconfig'
+            self.relay_config = self.root / 'relay-kubeconfig'
+            self.relay_credential = self.root / 'relay-credential'
             for path in (*self.notify_modes, self.sudo):
                 del self.modes[path]
-            self.modes.update({self.program: 0o755, self.config: 0o644, self.kubeconfig: 0o600})
+            self.modes.update({self.program: 0o755, self.config: 0o644, self.kubeconfig: 0o600,
+                               self.relay_config: 0o600})
         self.old = {}
         self.uid = None
 
@@ -316,8 +319,8 @@ class Node:
             self.old[self.revoked] = b''.join(line + b'\n' for line in lines)
             errors = []
             for path, mode in self.modes.items():
-                # Older deployments have no delivery kubeconfig.
-                if self.issuer and path == self.kubeconfig and str(path) not in meta['files']:
+                # Either kubeconfig can be absent in an older manifest.
+                if self.issuer and path in (self.kubeconfig, self.relay_config) and str(path) not in meta['files']:
                     continue
                 # An older deployment may predate notifications entirely.
                 if path in self.notify_modes and str(self.unit) not in meta['files']:
@@ -338,11 +341,12 @@ class Node:
                 require(not os.path.lexists(path), f'unmanaged file: {path}')
         if self.issuer:
             require(not os.path.lexists(self.sudo), 'unexpected issuer sudo rule')
-            if os.path.lexists(self.credential):
-                st = self.credential.lstat()
-                require(self.uid and stat.S_ISREG(st.st_mode) and st.st_uid == self.uid
-                        and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o400
-                        and st.st_size <= 16384, 'unsafe issuer credential')
+            for path, owner, mode in self.credentials():
+                if os.path.lexists(path):
+                    st = path.lstat()
+                    require(self.uid and stat.S_ISREG(st.st_mode) and st.st_uid == owner
+                            and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == mode
+                            and st.st_size <= 16384, f'unsafe credential: {path}')
         if self.unit in self.old:
             read(self.queue, 0o600)
         else:
@@ -375,8 +379,12 @@ class Node:
     def verify(self, active):
         run('sshd', '-t')
         users = {p.pw_name for p in pwd.getpwall()} | {self.user, self.req['Admin'], 'root'}
+        for source in self.req['Sources']:
+            self.verify_source(active, users, source)
+
+    def verify_source(self, active, users, source):
         for user in sorted(users):
-            opts = run('sshd', '-T', '-C', f"user={user},host=x,addr={self.req['Source']}")
+            opts = run('sshd', '-T', '-C', f"user={user},host=x,addr={source}")
             effective = dict(line.split(' ', 1) for line in opts.splitlines() if ' ' in line)
             if active and user == self.user:
                 if self.issuer:
@@ -480,16 +488,18 @@ class Node:
             host = kube['server']
             if ':' in host:
                 host = f'[{host}]'
-            files[self.kubeconfig] = json.dumps({
-                'apiVersion': 'v1', 'kind': 'Config',
-                'clusters': [{'name': 'api', 'cluster': {
-                    'server': f"https://{host}:{kube['port']}",
-                    'certificate-authority': '/etc/kubernetes/pki/ca.crt',
-                }}],
-                'users': [{'name': 'issuer', 'user': {'tokenFile': str(self.credential)}}],
-                'contexts': [{'name': 'delivery', 'context': {'cluster': 'api', 'user': 'issuer'}}],
-                'current-context': 'delivery',
-            }, indent=2).encode()
+            for path, user, credential in ((self.kubeconfig, 'issuer', self.credential),
+                                           (self.relay_config, 'relay', self.relay_credential)):
+                files[path] = json.dumps({
+                    'apiVersion': 'v1', 'kind': 'Config',
+                    'clusters': [{'name': 'api', 'cluster': {
+                        'server': f"https://{host}:{kube['port']}",
+                        'certificate-authority': '/etc/kubernetes/pki/ca.crt',
+                    }}],
+                    'users': [{'name': user, 'user': {'tokenFile': str(credential)}}],
+                    'contexts': [{'name': 'delivery', 'context': {'cluster': 'api', 'user': user}}],
+                    'current-context': 'delivery',
+                }, indent=2).encode()
             return uid, files
         unit = f'''[Unit]
 Description=SSH access notifications for {self.user}
@@ -517,21 +527,27 @@ WantedBy=multi-user.target
             **files,
         }
 
-    def restore_credential(self, value):
-        fd = os.open(self.credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+    def credentials(self):
+        return ((self.credential, self.uid, 0o400), (self.relay_credential, 0, 0o600))
+
+    def restore_credential(self, path, owner, mode, value):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         with os.fdopen(fd, 'wb') as f:
             f.write(value)
             f.flush()
             os.fsync(f.fileno())
-            os.fchown(f.fileno(), self.uid, -1)
+            os.fchown(f.fileno(), owner, -1)
 
     def change(self):
         self.inspect()
         uid, files = self.desired()
         need_hook = not self.issuer and uid and (self.hook not in self.old or self.req['Rotate'])
         plan = []
-        if self.issuer and not uid and self.credential.exists():
-            plan.append('- ' + str(self.credential) + ' (非表示)')
+        remove = []
+        if self.issuer and not uid:
+            remove = [(p, owner, mode) for p, owner, mode in self.credentials() if p.exists()]
+            for path, _, _ in remove:
+                plan.append('- ' + str(path) + ' (非表示)')
         if uid != self.uid:
             action = '+' if uid else '- after terminating sessions:'
             plan.append(f'{action} {self.user} uid={uid or self.uid} HOME={self.home}')
@@ -573,9 +589,9 @@ WantedBy=multi-user.target
                 drain(self.user, self.uid)
                 if self.unit in self.old:
                     self.stop_notifications()
-                if self.issuer and self.credential.exists():
-                    undo.callback(self.restore_credential, self.credential.read_bytes())
-                    self.credential.unlink()
+                for path, owner, mode in remove:
+                    undo.callback(self.restore_credential, path, owner, mode, path.read_bytes())
+                    path.unlink()
                 run('userdel', self.user)
                 undo.callback(self.create, self.uid)
             files[self.state] = self.metadata(files, uid)

@@ -131,7 +131,7 @@ def execute(args, pairs, request, admin):
     return (4, opened) if opened else (0, {'closed': True})
 
 
-def install():
+def install(relay):
     # Provision on the control plane only. Never stage the issuer credential.
     value = sys.stdin.buffer.read(16385)
     check(len(value) <= 16384 and re.fullmatch(rb'[\w-]+\.[\w-]+\.[\w-]+\n?', value))
@@ -140,13 +140,14 @@ def install():
         fcntl.flock(lock, fcntl.LOCK_EX)
         uid = pwd.getpwnam('penelope-issuer').pw_uid
         check(uid and uid == json.loads((ROOT / 'state.json').read_bytes())['uid'])
-        CREDENTIAL.unlink(missing_ok=True)
-        fd = os.open(CREDENTIAL, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        path = ROOT / 'relay-credential' if relay else CREDENTIAL
+        path.unlink(missing_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if relay else 0o400)
         with os.fdopen(fd, 'wb') as f:
             f.write(value.rstrip())
             f.flush()
             os.fsync(f.fileno())
-            os.fchown(f.fileno(), uid, -1)
+            os.fchown(f.fileno(), 0 if relay else uid, -1)
     finally:
         os.close(lock)
     return 0, None
@@ -154,8 +155,8 @@ def install():
 
 def run():
     admin = os.geteuid() == 0
-    if admin and sys.argv[1:] == ['install']:
-        return install()
+    if admin and sys.argv[1:] in (['install'], ['install-relay']):
+        return install(sys.argv[1] == 'install-relay')
     settings = json.loads((ROOT / 'kube.json').read_bytes())
     pairs = [(p['agent'], p['name']) for p in settings['permissions']]
     client = None

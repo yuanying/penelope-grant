@@ -4,12 +4,16 @@ package receipt
 import (
 	"encoding/json/v2"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/yuanying/penelope-grant/internal/access"
 	"github.com/yuanying/penelope-grant/internal/cert"
+	"github.com/yuanying/penelope-grant/internal/config"
 )
 
 type Store string
@@ -44,8 +48,26 @@ func read(path string) (Record, error) {
 	return r, nil
 }
 
-func (s Store) Uncertain() ([]Record, error) {
-	return s.records(func(r Record) bool { return r.State == "uncertain" })
+// ShowOpen includes expired grants: expiry alone does not end a login.
+func (s Store) ShowOpen(out io.Writer, except string) error {
+	records, err := s.records(func(r Record) bool { return r.State != "closed" && r.Agent != except })
+	var view strings.Builder
+	view.WriteString("閉じていない SSH（この端末で許可した分だけ）\n")
+	for _, r := range records {
+		if !config.ValidName(r.Agent) || !access.ValidID(r.ID) {
+			return errors.New("控えの名前が不正です")
+		}
+		state := "渡した"
+		if r.State == "uncertain" {
+			state = "未確定（渡った扱い）"
+		}
+		if !r.Spec.Before.After(time.Now()) {
+			state += "・期限切れ・閉じていない"
+		}
+		fmt.Fprintf(&view, "  %s/%s %q %s 期限 %s: penelope-grant --agent %s revoke %s\n", r.Agent, r.ID, r.Spec.Principals, state, r.Spec.Before.Local().Format(time.RFC3339), r.Agent, r.ID)
+	}
+	_, writeErr := io.WriteString(out, view.String())
+	return errors.Join(err, writeErr)
 }
 
 func (s Store) Open(agent string) ([]Record, error) {

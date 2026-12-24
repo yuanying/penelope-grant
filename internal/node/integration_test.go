@@ -107,7 +107,7 @@ func TestRealNode(t *testing.T) {
 		t.Helper()
 		s.In = strings.NewReader("alpha\n")
 		err := s.Run(args)
-		if strings.Contains(s.Out.(*bytes.Buffer).String(), "fake-token") || strings.Contains(s.Out.(*bytes.Buffer).String(), "fake.issuer.credential") {
+		if strings.Contains(s.Out.(*bytes.Buffer).String(), "fake.relay.credential") || strings.Contains(s.Out.(*bytes.Buffer).String(), "fake-token") || strings.Contains(s.Out.(*bytes.Buffer).String(), "fake.issuer.credential") {
 			t.Fatal("webhook disclosed")
 		}
 		t.Log(s.Out.(*bytes.Buffer).String())
@@ -164,7 +164,31 @@ func TestRealNode(t *testing.T) {
 	if out, err := provision.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatal("issuer credential installation failed or produced output")
 	}
+	const issuerDir = "/etc/ssh/penelope-grant/penelope-issuer/"
+	// Reproduce a deployment predating relay support, including its manifest.
+	legacy := func() {
+		run("sudo", "python3", "-c", `import json,pathlib
+root=pathlib.Path("/etc/ssh/penelope-grant/penelope-issuer")
+state=root/"state.json"
+meta=json.loads(state.read_bytes())
+path=root/"relay-kubeconfig"
+del meta["files"][str(path)]
+path.unlink()
+state.write_text(json.dumps(meta))`)
+	}
+	legacy()
 	must("deploy-issuer", "alpha")
+	relay := exec.Command("sudo", program, "install-relay")
+	relay.Stdin = strings.NewReader("fake.relay.credential")
+	if out, err := relay.CombinedOutput(); err != nil || len(out) != 0 {
+		t.Fatal("relay installation failed or produced output")
+	}
+	must("deploy-issuer", "alpha")
+	for _, name := range []string{"relay-kubeconfig", "relay-credential"} {
+		if run("sudo", "stat", "-c", "%u:%a", issuerDir+name) != "0:600" || exec.Command("sudo", "-u", config.IssuerUser, "test", "-r", issuerDir+name).Run() == nil {
+			t.Fatal(name)
+		}
+	}
 	if run("sudo", program, "show") != "[]" {
 		t.Fatal("expected no markers")
 	}
@@ -216,6 +240,30 @@ func TestRealNode(t *testing.T) {
 	// Admin probes and rejected logins must not appear before this marker.
 	must("notify-test", "alpha")
 	expect("iris:alpha", "test ")
+	// A second resident shares the host and CA, not the login or revocation list.
+	first := s.Agent
+	secondAgent := first
+	secondAgent.Name, secondAgent.User = "coral", "testsecond"
+	secondAgent.Targets = []config.Target{*target}
+	secondAgent.Targets[0].Source = config.Sources{"192.0.2.8/32", "192.0.2.2/32"}
+	s.Agent = secondAgent
+	s.ReadWebhook = func() ([]byte, error) {
+		return []byte("https://hooks.slack.com/services/example/channel/fake-token"), nil
+	}
+	run("sudo", "install", "-m", "644", dir+"/second-conflict", conflict)
+	if err := change("deploy", "alpha"); err == nil || !strings.Contains(err.Error(), "not effective") {
+		t.Fatalf("ignored second source conflict: %v", err)
+	}
+	run("sudo", "rm", conflict)
+	must("deploy", "alpha")
+	deny(secondAgent.User)
+	signSecond := func() {
+		run("ssh-keygen", "-q", "-s", dir+"/ca", "-I", "coral/req-9", "-n", "coral:alpha", "-V", "-1m:+1h", "-O", "clear", "-O", "source-address=192.0.2.8/32,192.0.2.2/32", dir+"/client.pub")
+	}
+	signSecond()
+	deny(first.User)
+	s.Agent = first
+	sign("iris:alpha", "-1m:+1h")
 	pid := run("sudo", "cat", pidFile)
 	run("sudo", "kill", "-0", pid)
 	// The control sockets are readiness signals, not timers for authentication.
@@ -266,6 +314,16 @@ func TestRealNode(t *testing.T) {
 		t.Fatal("root nohup survived")
 	}
 	deny(s.Agent.User)
+	signSecond()
+	if err := ssh(secondAgent.User, target.Address, "true").Run(); err != nil {
+		t.Fatal("other resident revoked", err)
+	}
+	expect("coral:alpha", "login ", "coral/req-9")
+	expect("coral:alpha", "end ", "coral/req-9")
+	s.Agent = secondAgent
+	must("undeploy", "alpha")
+	s.Agent = first
+	sign("iris:alpha", "-1m:+1h")
 	must("deploy", "alpha")
 	deny(s.Agent.User)
 	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/other")
@@ -308,6 +366,12 @@ func TestRealNode(t *testing.T) {
 	deny("penelope-issuer")
 	must("undeploy-issuer", "alpha")
 	run("sudo", "test", "!", "-e", kubeconfig)
+	for _, name := range []string{"relay-kubeconfig", "relay-credential"} {
+		run("sudo", "test", "!", "-e", issuerDir+name)
+	}
+	must("deploy-issuer", "alpha")
+	legacy()
+	must("undeploy-issuer", "alpha")
 	if exec.Command("sudo", "test", "-e", "/etc/ssh/penelope-grant/penelope-issuer/credential").Run() == nil {
 		t.Fatal("issuer credential survived undeploy")
 	}

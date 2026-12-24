@@ -55,6 +55,49 @@
         "/opt/bin/kubectl",
         "--kubeconfig=/etc/ssh/penelope-grant/penelope-issuer/kubeconfig"
       ]
+    },
+    {
+      "name": "coral",
+      "kinds": [
+        "ssh"
+      ],
+      "namespace": "lab",
+      "kubectl": [
+        "sudo",
+        "-n",
+        "/opt/bin/kubectl",
+        "--kubeconfig=/etc/ssh/penelope-grant/penelope-issuer/kubeconfig"
+      ],
+      "user": "responder",
+      "requests": {
+        "kubectl": [
+          "sudo",
+          "-n",
+          "/opt/bin/kubectl",
+          "--kubeconfig=/etc/ssh/penelope-grant/penelope-issuer/relay-kubeconfig"
+        ],
+        "pod": "responder-0"
+      },
+      "targets": [
+        {
+          "name": "alpha",
+          "address": "192.0.2.2",
+          "port": 22,
+          "admin": "keeper",
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi18EAXiNl+WoYQih/BjD8o4AuIiVtICFaQ0SRbAz/g"
+          ],
+          "group": "single",
+          "source": [
+            "192.0.2.9/32",
+            "192.0.2.3/32"
+          ],
+          "warning": "ほかの住人の許可を閉じてから渡す。",
+          "rules": [
+            "終わったら知らせる。"
+          ]
+        }
+      ]
     }
   ],
   "kube": {
@@ -76,6 +119,14 @@
         "agent": "jade",
         "name": "repair",
         "secret": "jade-windows",
+        "context": "demo-repair",
+        "description": "作業用の設定を変更する。",
+        "after_close": "設定を元の値に戻したか確認する。"
+      },
+      {
+        "agent": "coral",
+        "name": "repair",
+        "secret": "coral-windows",
         "context": "demo-repair",
         "description": "作業用の設定を変更する。",
         "after_close": "設定を元の値に戻したか確認する。"

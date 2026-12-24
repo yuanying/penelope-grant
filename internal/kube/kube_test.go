@@ -12,6 +12,7 @@ import (
 
 	"github.com/yuanying/penelope-grant/internal/cert"
 	"github.com/yuanying/penelope-grant/internal/config"
+	"github.com/yuanying/penelope-grant/internal/receipt"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -23,6 +24,23 @@ func example() Session {
 		Kube:   &config.Kube{Cluster: "demo", Permissions: []config.Permission{{Agent: "iris", Name: "repair", Secret: "windows", AfterClose: "check settings"}}},
 		Planes: []config.Target{{Name: "alpha", Address: "192.0.2.2"}, {Name: "beta", Address: "192.0.2.3"}},
 		Out:    new(bytes.Buffer), In: strings.NewReader("repair\n"), Check: func() error { return nil },
+	}
+}
+
+func TestKubeConfirmationIncludesBothResidentsSSHGrants(t *testing.T) {
+	s := example()
+	s.Store = receipt.Store(t.TempDir() + "/receipts")
+	for _, agent := range []string{"iris", "jade"} {
+		if err := s.Store.Save(receipt.Record{Agent: agent, ID: "older", State: "delivered"}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.In = strings.NewReader("\n")
+	s.run = func(time.Duration, []string, []byte) ([]byte, int) { return []byte("[]"), 0 }
+	_ = s.Grant("repair", time.Hour, "")
+	view := fmt.Sprint(s.Out)
+	if !strings.Contains(view, "iris revoke older") || !strings.Contains(view, "jade revoke older\n許す場合") {
+		t.Fatal(view)
 	}
 }
 
