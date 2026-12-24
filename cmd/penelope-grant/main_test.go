@@ -25,6 +25,26 @@ func TestKubeOnlyEmergencyStopStillClosesIssuerAndAllMarkers(t *testing.T) {
 	}
 }
 
+func TestRevokeCARejectsUnknownLabelAndAmbiguousScope(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PENELOPE_GRANT_CONFIG", dir)
+	data, err := os.ReadFile("../../docs/example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "grant.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"revoke", "--ca", "unknown"}); err == nil || !strings.Contains(err.Error(), "未登録の CA") {
+		t.Fatal(err)
+	}
+	for _, args := range []string{"revoke --ca", "revoke --ca unknown alpha", "--agent iris revoke --ca unknown", "--ca demo revoke --ca unknown"} {
+		if err := run(strings.Fields(args)); err == nil || !strings.Contains(err.Error(), "引数") {
+			t.Fatal(args, err)
+		}
+	}
+}
+
 func TestListReadsConfigFromEnvironment(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PENELOPE_GRANT_CONFIG", dir)

@@ -54,7 +54,7 @@ func run(args []string) error {
 	})
 	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
 	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | deploy-issuer 対象 | undeploy-issuer 対象 | kube 権限 --to 住人 [--for 1h] [--plane 対象] | revoke ID | revoke --kube 権限 --to 住人 | revoke --all [対象…]")
+		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | deploy-issuer 対象 | undeploy-issuer 対象 | kube 権限 --to 住人 [--for 1h] [--plane 対象] | revoke ID | revoke --kube 権限 --to 住人 | revoke --all [対象…] | revoke --ca ラベル")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -87,7 +87,15 @@ func run(args []string) error {
 		}
 		*agent = k.to
 	}
-	validOp := namedKube || nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
+	oneCA := op == "revoke" && id == "--ca" && flags.NArg() == 3 && config.ValidName(flags.Arg(2))
+	if oneCA {
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name != "config" {
+				oneCA = false
+			}
+		})
+	}
+	validOp := oneCA || namedKube || nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
 	if *dir == "" || !validOp || op != "grant" && (*minutes != 0 || op != "kube" && label != "") {
 		flags.Usage()
 		return errors.New("引数を確認してください")
@@ -114,6 +122,15 @@ func run(args []string) error {
 	if op == "revoke" && strings.HasPrefix(id, "mac-") && cfg.Kube != nil {
 		return ks.ByID(id, cfg.Agents, *agent)
 	}
+	home, homeErr := os.UserHomeDir()
+	store := receipt.Store(filepath.Join(home, ".local", "state", "penelope-grant"))
+	if oneCA {
+		if homeErr != nil {
+			return homeErr
+		}
+		n := node.Session{Kube: cfg.Kube, Planes: ks.Planes, CAs: cfg.CAs, Out: os.Stdout, Store: store}
+		return n.RevokeCA(cfg.Agents, flags.Arg(2), ks.RevokeAll)
+	}
 	a, err := cfg.Select(*agent)
 	if err != nil {
 		return err
@@ -135,13 +152,11 @@ func run(args []string) error {
 			return fmt.Errorf("ssh を受けない住人には %s を使えません", op)
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
+	if homeErr != nil {
+		return homeErr
 	}
-	store := filepath.Join(home, ".local", "state", "penelope-grant")
 	client := access.Client{Agent: a, SSH: "/usr/bin/ssh"}
-	s := grant.Session{Agent: a, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: receipt.Store(store)}
+	s := grant.Session{Agent: a, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: store}
 	if nodeOp {
 		n := node.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Agent: a, CAs: cfg.CAs, Call: s.Call, Store: s.Store, Out: os.Stdout}
 		if op != "revoke" {

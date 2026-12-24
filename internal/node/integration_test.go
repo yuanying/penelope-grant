@@ -94,6 +94,9 @@ func TestRealNode(t *testing.T) {
 	target.HostKeys = []string{run("ssh-keygen", "-y", "-f", dir+"/host")}
 	s.Agent.User = "testresident"
 	s.CAs[0].PublicKey = run("ssh-keygen", "-y", "-f", dir+"/ca")
+	run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", dir+"/lost")
+	lost := run("ssh-keygen", "-y", "-f", dir+"/lost")
+	s.CAs = append(s.CAs, config.CA{Label: "lost", PublicKey: lost})
 	r.Spec.PublicKey = run("ssh-keygen", "-y", "-f", dir+"/client")
 	r.Spec.CA = s.CAs[0].PublicKey
 	r.Hosts[0].User, r.Hosts[0].Port, r.Hosts[0].HostKeys = s.Agent.User, target.Port, target.HostKeys
@@ -271,6 +274,18 @@ func TestRealNode(t *testing.T) {
 	sign("iris:alpha", "-1m:+1h")
 	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
 		t.Fatal(string(out), err)
+	}
+	if err := s.RevokeCA([]config.Agent{s.Agent}, "lost", func([]config.Agent) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range []string{s.Agent.User, config.IssuerUser} {
+		lines := run("sudo", "cat", "/etc/ssh/penelope-grant/"+user+"/revoked")
+		if !strings.Contains(lines, lost) || strings.Contains(lines, s.CAs[0].PublicKey) {
+			t.Fatalf("unexpected revocations for %s: %s", user, lines)
+		}
+	}
+	if out, err := ssh(s.Agent.User, target.Address, "true").CombinedOutput(); err != nil {
+		t.Fatal("unaffected CA rejected", string(out), err)
 	}
 	// A second operator revokes an unrelated key at the same time as --all.
 	// Neither update may disappear, including after rotating the CA.

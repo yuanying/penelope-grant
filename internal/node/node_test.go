@@ -31,6 +31,66 @@ func fixture(t *testing.T) (Session, receipt.Record) {
 	return Session{Agent: a, CAs: c.CAs, Store: receipt.Store(t.TempDir() + "/records"), Out: new(bytes.Buffer)}, rec
 }
 
+func TestRevokeCAClosesOnlyReceiptsSignedByRevokedCA(t *testing.T) {
+	for _, tc := range []struct{ label, want string }{{"demo", "closed"}, {"other", "uncertain"}} {
+		t.Run(tc.label, func(t *testing.T) {
+			s, r := fixture(t)
+			s.CAs = append(s.CAs, config.CA{Label: "other", PublicKey: "another-key"})
+			if err := s.Store.Save(r, true); err != nil {
+				t.Fatal(err)
+			}
+			s.remote = func(config.Target, request) error { return nil }
+			if err := s.RevokeCA([]config.Agent{s.Agent}, tc.label, func([]config.Agent) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := s.Store.Read(r.Agent, r.ID)
+			if err != nil || saved.State != tc.want {
+				t.Fatalf("state = %q, want %q, err = %v", saved.State, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestRevokeCAContinuesThroughAllResidentsAndIssuersBeforeMarkers(t *testing.T) {
+	s, r := fixture(t)
+	r.Spec.CA = "selected"
+	if err := s.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	s.CAs = append(s.CAs, config.CA{Label: "lost", PublicKey: "selected"})
+	s.Kube = &config.Kube{Cluster: "demo"}
+	s.Planes = []config.Target{{Name: "alpha"}, {Name: "beta"}}
+	s.Agent.Targets = append(s.Agent.Targets, config.Target{Name: "beta"})
+	other := s.Agent
+	other.Name, other.User = "rose", "visitor"
+	agents := []config.Agent{s.Agent, {Name: "jade"}, other}
+	down := errors.New("offline")
+	var calls []string
+	s.remote = func(target config.Target, req request) error {
+		if req.Op != "revoke" || req.Key != "selected" {
+			t.Fatalf("unexpected revocation: %+v", req)
+		}
+		calls = append(calls, req.Agent+"/"+target.Name)
+		if target.Name == "alpha" {
+			return down
+		}
+		return nil
+	}
+	err := s.RevokeCA(agents, "lost", func(all []config.Agent) error {
+		for _, a := range all {
+			calls = append(calls, "markers/"+a.Name)
+		}
+		return nil
+	})
+	if !errors.Is(err, down) || strings.Join(calls, " ") != "iris/alpha iris/beta rose/alpha rose/beta kube-issuer/alpha kube-issuer/beta markers/iris markers/jade markers/rose" {
+		t.Fatal(calls, err)
+	}
+	saved, err := s.Store.Read(r.Agent, r.ID)
+	if err != nil || saved.State != r.State {
+		t.Fatal(saved, err)
+	}
+}
+
 func TestOfflineRevokeClosesUncertainGrantOnlyAfterEveryHost(t *testing.T) {
 	s, r := fixture(t)
 	b := s.Agent.Targets[0]

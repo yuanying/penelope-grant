@@ -115,6 +115,65 @@ func (s Session) Run(args []string) error {
 			}
 		}
 	}
+	result = errors.Join(result, s.targets(req, names, records))
+	if req.Op == "all" {
+		result = errors.Join(result, s.revokeIssuers(req, args[2:]))
+	}
+	return result
+}
+
+// RevokeCA uses the single-key revoke operation, never "all": the latter
+// also adds every CA currently installed on the remote host.
+func (s Session) RevokeCA(agents []config.Agent, label string, markers func([]config.Agent) error) error {
+	i := slices.IndexFunc(s.CAs, func(c config.CA) bool { return c.Label == label })
+	if i < 0 {
+		return fmt.Errorf("未登録の CA: %q", label)
+	}
+	if s.remote == nil {
+		s.remote = s.connect
+	}
+	req := request{Op: "revoke", Key: s.CAs[i].PublicKey}
+	var result error
+	for _, a := range agents {
+		if !a.SSH() {
+			continue
+		}
+		s.Agent = a
+		req.Agent, req.User = a.Name, a.User
+		var names []string
+		for _, t := range a.Targets {
+			names = append(names, t.Name)
+		}
+		records, err := s.Store.Open(a.Name)
+		// Other CAs' certificates can still open a new session after the disconnect.
+		records = slices.DeleteFunc(records, func(r receipt.Record) bool { return r.Spec.CA != req.Key })
+		_, printErr := fmt.Fprintf(s.Out, "住人 %s\n", a.Name)
+		result = errors.Join(result, err, printErr, s.targets(req, names, records))
+	}
+	result = errors.Join(result, s.revokeIssuers(req, nil))
+	// Try every marker even if a compromised issuer could still reopen it.
+	return errors.Join(result, markers(agents))
+}
+
+func (s Session) revokeIssuers(req request, names []string) error {
+	var result error
+	for _, t := range s.Planes {
+		if s.Agent.SSH() && len(names) > 0 && !slices.Contains(names, t.Name) {
+			continue
+		}
+		if err := s.issuer(t, req); err != nil {
+			_, printErr := fmt.Fprintf(s.Out, "%s 発行の口: 閉じられない %q\n", t.Name, err.Error())
+			result = errors.Join(result, printErr, fmt.Errorf("%s 発行の口: %w", t.Name, err))
+		} else {
+			_, printErr := fmt.Fprintf(s.Out, "%s 発行の口: 閉じた\n", t.Name)
+			result = errors.Join(result, printErr)
+		}
+	}
+	return result
+}
+
+func (s Session) targets(req request, names []string, records []receipt.Record) error {
+	var result error
 	closed := map[string]bool{}
 	for _, name := range names {
 		t, err := s.target(name)
@@ -123,7 +182,7 @@ func (s Session) Run(args []string) error {
 			req.Source, _, _ = strings.Cut(t.Source, "/")
 			err = s.remote(t, req)
 		}
-		if args[0] != "revoke" {
+		if req.Op != "revoke" && req.Op != "all" {
 			return err
 		}
 		if err != nil {
@@ -133,20 +192,6 @@ func (s Session) Run(args []string) error {
 			_, printErr := fmt.Fprintf(s.Out, "%s: 閉じた\n", name)
 			result = errors.Join(result, printErr)
 			closed[name] = true
-		}
-	}
-	if req.Op == "all" {
-		for _, t := range s.Planes {
-			if s.Agent.SSH() && len(args) > 2 && !slices.Contains(names, t.Name) {
-				continue
-			}
-			if err := s.issuer(t, req); err != nil {
-				_, printErr := fmt.Fprintf(s.Out, "%s 発行の口: 閉じられない %q\n", t.Name, err.Error())
-				result = errors.Join(result, printErr, fmt.Errorf("%s 発行の口: %w", t.Name, err))
-			} else {
-				_, printErr := fmt.Fprintf(s.Out, "%s 発行の口: 閉じた\n", t.Name)
-				result = errors.Join(result, printErr)
-			}
 		}
 	}
 	for _, r := range records {
