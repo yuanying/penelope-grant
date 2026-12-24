@@ -95,13 +95,6 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 		From: now.Add(-5 * time.Minute), Before: now.Add(5 * time.Minute),
 		Command: fmt.Sprintf("issue %s %s %d %s", p.Agent, name, duration/time.Second, id),
 	}
-	for _, m := range marks {
-		if m.Permission == name {
-			if _, err := fmt.Fprintf(s.Out, "閉じていない: %s %s 期限 %s\n", m.Agent, name, m.Expires.Local().Format(time.RFC3339)); err != nil {
-				return err
-			}
-		}
-	}
 	a := s.Agent
 	pod := ""
 	if a.Pod != "" {
@@ -110,11 +103,29 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 	if _, err := fmt.Fprintf(s.Out, "%s %s → %s / %s (%s)\n%s\n"+
 		"発行先 %s / %s、期間 %s（期限の目安 %s）\n"+
 		"届け先 %s %s/Secret %s キー %s%s\n"+
-		"署名: CA %s  %s %s %s（%s から %s）\n許す場合だけ権限名 %s を入力: ",
+		"署名: CA %s  %s %s %s（%s から %s）\n",
 		id, p.Agent, s.Kube.Cluster, name, p.Context, p.Description,
 		target.Name, target.Address, duration, now.Add(duration).Format(time.RFC3339),
 		s.destination(target), a.Namespace, p.Secret, name, pod,
-		s.CA.Label, spec.Principals[0], spec.Command, ssh.FingerprintSHA256(pub), spec.From.Format(time.RFC3339), spec.Before.Format(time.RFC3339), name); err != nil {
+		s.CA.Label, spec.Principals[0], spec.Command, ssh.FingerprintSHA256(pub), spec.From.Format(time.RFC3339), spec.Before.Format(time.RFC3339)); err != nil {
+		return err
+	}
+	for _, m := range marks {
+		if m.Permission != name {
+			continue
+		}
+		expires := m.Expires.Local().Format(time.RFC3339)
+		warning := fmt.Sprintf("同じ権限 %s が、いま %s にも渡っています（期限 %s）。", name, m.Agent, expires)
+		action := "交代なら、先に閉じてください"
+		if !m.Expires.After(now) {
+			warning = fmt.Sprintf("%s の同じ権限 %s は期限切れですが、印を閉じていません（期限 %s）。", m.Agent, name, expires)
+			action = "印を閉じてください"
+		}
+		if _, err := fmt.Fprintf(s.Out, "\n注意: %s\n%s: penelope-grant revoke --kube %s --to %s\n\n", warning, action, name, m.Agent); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(s.Out, "許す場合だけ権限名 %s を入力: ", name); err != nil {
 		return err
 	}
 	answer, err := bufio.NewReader(s.In).ReadString('\n')

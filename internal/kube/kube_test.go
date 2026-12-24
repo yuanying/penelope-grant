@@ -26,6 +26,21 @@ func example() Session {
 	}
 }
 
+func TestExpiredMarkerWarnsWithoutClaimingActiveAccess(t *testing.T) {
+	s := example()
+	s.In = strings.NewReader("\n")
+	s.run = func(_ time.Duration, args []string, _ []byte) ([]byte, int) {
+		if strings.HasSuffix(strings.Join(args, " "), " show") {
+			return []byte("[" + strings.Replace(marker, "iris", "jade", 1) + "]"), 0
+		}
+		return nil, 0
+	}
+	_ = s.Grant("repair", time.Hour, "")
+	if !strings.Contains(fmt.Sprint(s.Out), "注意: jade の同じ権限 repair は期限切れですが、印を閉じていません") {
+		t.Fatal("expected an expired, unclosed marker warning")
+	}
+}
+
 func TestIssueOnceAndContainToken(t *testing.T) {
 	for mode, want := range map[string]string{
 		"ok":                     "show probe issue write notify show",
@@ -60,6 +75,7 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 			if mode == "locked" {
 				s.Unlock = func() error { return fmt.Errorf("locked") }
 			}
+			expires := time.Now().Add(30 * time.Minute).Format(time.RFC3339)
 			var id string
 			s.Sign = func(p cert.Spec) (string, error) {
 				if mode == "plane denied" {
@@ -67,7 +83,14 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				}
 				if mode == "plane" {
 					view := fmt.Sprint(s.Out)
-					for _, word := range []string{"CA demo", "届け先 beta", "jade", "閉じていない", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Local().Format(time.RFC3339)} {
+					// Warn about the other holder immediately above the prompt, without blocking issuance.
+					warning := "\n\n注意: 同じ権限 repair が、いま jade にも渡っています（期限 " + expires + "）。\n" +
+						"交代なら、先に閉じてください: penelope-grant revoke --kube repair --to jade\n\n" +
+						"許す場合だけ権限名 repair を入力: "
+					if !strings.HasSuffix(view, warning) || strings.Count(view, expires) != 1 {
+						t.Fatal("expected a single warning immediately before the prompt")
+					}
+					for _, word := range []string{"CA demo", "届け先 beta"} {
 						if !strings.Contains(view, word) {
 							t.Fatalf("missing %s before signing", word)
 						}
@@ -105,7 +128,8 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				case strings.HasSuffix(cmd, " show"):
 					if mode == "plane" && id == "" {
 						steps = append(steps, "show")
-						return []byte("[" + strings.Replace(marker, "iris", "jade", 1) + "]"), 0
+						other := strings.NewReplacer("iris", "jade", "2026-01-01T00:00:00Z", expires).Replace(marker)
+						return []byte("[" + other + "]"), 0
 					}
 					steps = append(steps, "show")
 					if id == "" || mode == "closed during delivery" {
