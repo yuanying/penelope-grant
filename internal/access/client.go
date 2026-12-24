@@ -6,14 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/yuanying/penelope-grant/internal/config"
 )
 
 type Client struct {
-	Agent config.Agent
-	SSH   string
+	Agent  config.Agent
+	SSH    string
+	Planes []config.Target
+	Plane  func(config.Target, string, []byte) ([]byte, int)
 }
 
 type failure struct{ code int }
@@ -44,13 +47,34 @@ func (c Client) Call(op, id string, input []byte) ([]byte, error) {
 		return nil, failure{2}
 	}
 	a := c.Agent
-	// Do not reuse a master which might already have agent forwarding.
-	args := []string{"-T", "-a", "-S", "none", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes", a.Destination}
-	args = append(args, a.Kubectl...)
-	args = append(args, "-n", a.Namespace, "exec", "-i", a.Pod, "-c", "backend", "--", "penelope-access", op)
-	if id != "" {
-		args = append(args, id)
+	route := config.Route{Destination: a.Destination, Kubectl: a.Kubectl, Pod: a.Pod}
+	if a.Requests != nil {
+		route = *a.Requests
 	}
+	command := append([]string{}, route.Kubectl...)
+	command = append(command, "-n", a.Namespace, "exec", "-i", route.Pod, "-c", "backend", "--", "penelope-access", op)
+	if id != "" {
+		command = append(command, id)
+	}
+	if route.Destination == "" {
+		for _, t := range c.Planes {
+			body, code := c.Plane(t, strings.Join(command, " "), input)
+			switch code {
+			case 0:
+				return body, nil
+			case 1, 255:
+				continue
+			case 2, 3, 4:
+				return nil, failure{code}
+			default:
+				return nil, failure{1}
+			}
+		}
+		return nil, failure{1}
+	}
+	// Do not reuse a master which might already have agent forwarding.
+	args := []string{"-T", "-a", "-S", "none", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes", route.Destination}
+	args = append(args, command...)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, c.SSH, args...)

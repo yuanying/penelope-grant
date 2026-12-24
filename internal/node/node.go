@@ -29,14 +29,15 @@ type Session struct {
 }
 
 type request struct {
-	Kube                                   *config.Kube
-	Issuer                                 string
-	Op, Agent, User, Admin, Target, Source string
-	CAs                                    []string
-	Key                                    string
-	Since                                  int64
-	Notifier                               string
-	Rotate                                 bool
+	Kube                           *config.Kube
+	Issuer                         string
+	Op, Agent, User, Admin, Target string
+	Sources                        []string
+	CAs                            []string
+	Key                            string
+	Since                          int64
+	Notifier                       string
+	Rotate                         bool
 }
 
 func ValidArgs(args []string) bool {
@@ -182,7 +183,7 @@ func (s Session) targets(req request, names []string, records []receipt.Record) 
 		t, err := s.target(name)
 		if err == nil {
 			req.Admin, req.Target = t.Admin, t.Name
-			req.Source, _, _ = strings.Cut(t.Source, "/")
+			req.Sources = sourceAddresses(t)
 			err = s.remote(t, req)
 		}
 		if req.Op != "revoke" && req.Op != "all" {
@@ -211,10 +212,19 @@ func (s Session) targets(req request, names []string, records []receipt.Record) 
 	return result
 }
 
+func sourceAddresses(t config.Target) []string {
+	var addresses []string
+	for _, cidr := range t.Source {
+		addr, _, _ := strings.Cut(cidr, "/")
+		addresses = append(addresses, addr)
+	}
+	return addresses
+}
+
 func (s Session) issuer(t config.Target, req request) error {
 	req.Agent, req.User, req.Target = "kube-issuer", config.IssuerUser, s.Kube.Cluster
 	req.Admin, req.Kube = t.Admin, s.Kube
-	req.Source, _, _ = strings.Cut(t.Source, "/")
+	req.Sources = sourceAddresses(t)
 	return s.remote(t, req)
 }
 

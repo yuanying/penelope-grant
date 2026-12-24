@@ -25,6 +25,21 @@ func TestKubeOnlyEmergencyStopStillClosesIssuerAndAllMarkers(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopNamesOtherSSHResidentAndDistinguishesPartialFailure(t *testing.T) {
+	agents := []config.Agent{{Name: "iris", Kinds: []string{"ssh"}}, {Name: "jade", Kinds: []string{"ssh"}}}
+	for _, failure := range []error{nil, os.ErrPermission} {
+		err := revokeAll(agents[0], agents, func() error { return failure }, func([]config.Agent) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "--agent jade revoke --all") {
+			t.Fatalf("missing follow-up: %v", err)
+		}
+		lines := strings.Split(err.Error(), "\n")
+		last := lines[len(lines)-1]
+		if failure == nil && !strings.Contains(last, "すべて閉じた") || failure != nil && !strings.Contains(last, failure.Error()) {
+			t.Fatal(last)
+		}
+	}
+}
+
 func TestRevokeCARejectsUnknownLabelAndAmbiguousScope(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PENELOPE_GRANT_CONFIG", dir)

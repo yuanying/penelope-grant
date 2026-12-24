@@ -33,6 +33,29 @@ func TestPendingBindsRequestToLookupAndClock(t *testing.T) {
 	}
 }
 
+func TestRelayRetriesSameResponseOnlyOnConnectionFailureOrExitOne(t *testing.T) {
+	for _, code := range []int{1, 2, 3, 4, 5, 255, -1} {
+		c := access.Client{Agent: config.Agent{Namespace: "lab", Pod: "delivery", Kubectl: []string{"other"}, Requests: &config.Route{Kubectl: []string{"kubectl"}, Pod: "helper-0"}}, Planes: []config.Target{{Name: "alpha"}, {Name: "beta"}}}
+		c.Plane = func(p config.Target, command string, input []byte) ([]byte, int) {
+			if command != "kubectl -n lab exec -i helper-0 -c backend -- penelope-access respond req-7" || string(input) != "{}" {
+				t.Fatal(command, string(input))
+			}
+			if p.Name == "alpha" {
+				return nil, code
+			}
+			return []byte("confirmed"), 0
+		}
+		got, err := c.Call("respond", "req-7", []byte("{}"))
+		if code == 1 || code == 255 {
+			if err != nil || string(got) != "confirmed" {
+				t.Fatal(code, err)
+			}
+		} else if err == nil || code >= 2 && code <= 4 && access.Code(err) != code {
+			t.Fatal(code, err)
+		}
+	}
+}
+
 func TestSSHTransportDisablesForwardingAndReportsConflict(t *testing.T) {
 	script := t.TempDir() + "/ssh"
 	err := os.WriteFile(script, []byte(`#!/bin/sh

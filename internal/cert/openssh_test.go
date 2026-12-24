@@ -30,6 +30,7 @@ func TestSigningFailureReportsBoundedTerminalSafeDiagnostic(t *testing.T) {
 // Exercise the actual OpenSSH option and validity syntax without a hardware CA.
 func TestOpenSSHSignsExactlyReviewedScope(t *testing.T) {
 	s, _ := sample(t)
+	s.Source = "192.0.2.9/32,192.0.2.3/32"
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -53,6 +54,11 @@ func TestOpenSSHSignsExactlyReviewedScope(t *testing.T) {
 	}
 	if err := s.Verify(line); err != nil {
 		t.Fatal(err)
+	}
+	narrow := s
+	narrow.Source = "192.0.2.9/32"
+	if narrow.Verify(line) == nil {
+		t.Fatal("accepted extra source")
 	}
 	s.Principals = s.Principals[:1]
 	if s.Verify(line) == nil {

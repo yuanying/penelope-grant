@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -28,7 +29,9 @@ func main() {
 			return
 		}
 		// Errors can contain paths or untrusted JSON fragments.
-		fmt.Fprintf(os.Stderr, "失敗: %q\n", err.Error())
+		for _, line := range strings.Split(err.Error(), "\n") {
+			fmt.Fprintf(os.Stderr, "失敗: %q\n", line)
+		}
 		os.Exit(access.Code(err))
 	}
 }
@@ -148,9 +151,7 @@ func run(args []string) error {
 	}
 	if !a.SSH() {
 		switch op {
-		case "list":
-			return ks.List()
-		case "kube", "deploy-issuer", "undeploy-issuer":
+		case "list", "kube", "deploy-issuer", "undeploy-issuer":
 		case "revoke":
 			if id != "--all" {
 				return errors.New("ssh を受けない住人の申請は取り消せません")
@@ -162,7 +163,8 @@ func run(args []string) error {
 	if homeErr != nil {
 		return homeErr
 	}
-	client := access.Client{Agent: a, SSH: "/usr/bin/ssh"}
+	ks.Store = store
+	client := access.Client{Agent: a, SSH: "/usr/bin/ssh", Planes: ks.Planes, Plane: ks.Admin}
 	s := grant.Session{Agent: a, CAs: cfg.CAs, In: os.Stdin, Out: os.Stdout, Call: client.Call, Store: store}
 	if nodeOp {
 		n := node.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Agent: a, CAs: cfg.CAs, Call: s.Call, Store: s.Store, Out: os.Stdout}
@@ -235,6 +237,7 @@ func run(args []string) error {
 		ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA, s.Check, s.Sign
 		return ks.Grant(k.permission, k.duration, k.plane)
 	}
+	s.ShowMarkers = func(w io.Writer) error { ks.Out = w; return ks.List() }
 	return s.Grant(id, *minutes)
 }
 
@@ -304,12 +307,18 @@ func localCAKey(home string, ca config.CA, platform string) (string, error) {
 
 func revokeAll(selected config.Agent, agents []config.Agent, nodes func() error, markers func([]config.Agent) error) error {
 	err := errors.Join(nodes(), markers(agents))
-	if !selected.SSH() {
-		for _, a := range agents {
-			if a.SSH() {
-				err = errors.Join(err, fmt.Errorf("ノードの ssh は閉じていない。同じ設定で続けて実行（--config を指定した場合は同じ指定を追加）: penelope-grant --agent %s revoke --all", a.Name))
-			}
+	var warnings []string
+	for _, a := range agents {
+		if a.SSH() && a.Name != selected.Name {
+			warnings = append(warnings, fmt.Sprintf("%s のノードの ssh は閉じていない。同じ設定で続けて実行（--config を指定した場合は同じ指定を追加）: penelope-grant --agent %s revoke --all", a.Name, a.Name))
 		}
 	}
-	return err
+	if err != nil {
+		warnings = append(warnings, "閉じられないものがある: "+strings.ReplaceAll(err.Error(), "\n", "、"))
+	} else if len(warnings) > 0 {
+		warnings = append(warnings, selected.Name+" の分は、指定した対象と発行の口・印がすべて閉じた。ほかの住人は閉じていない")
+	} else {
+		return nil
+	}
+	return errors.New(strings.Join(warnings, "\n"))
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -154,6 +155,52 @@ func TestConfirmOnlyMatchingDeliveryAndNeverResign(t *testing.T) {
 	}
 }
 
+func TestConfirmShowsOtherResidentAndUnknownMarkersWithoutBlocking(t *testing.T) {
+	s, r, out := session(t)
+	s.Agent.Targets[0].Source = config.Sources{"192.0.2.9/32", "192.0.2.3/32"}
+	for _, a := range []string{"jade", "iris"} {
+		if err := s.Store.Save(receipt.Record{Agent: a, ID: "older", State: "delivered"}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Call = func(string, string, []byte) ([]byte, error) { return json.Marshal(r) }
+	s.ShowMarkers = func(io.Writer) error { return errors.New("offline") }
+	stop := errors.New("stop")
+	s.Sign = func(p cert.Spec) (string, error) {
+		view := out.String()
+		if p.Source != "192.0.2.9/32,192.0.2.3/32" || !strings.Contains(view, p.Source) || !strings.Contains(view, "jade revoke older") || strings.Contains(view, "iris revoke older") || !strings.Contains(view, "分からない\n署名する場合") {
+			t.Fatal(view)
+		}
+		return "", stop
+	}
+	if !errors.Is(s.Grant(r.ID, 30), stop) {
+		t.Fatal("warning blocked signing")
+	}
+}
+
+func TestRelayDoesNotResubmitRejectedResponse(t *testing.T) {
+	s, r, _ := session(t)
+	s.Agent.Requests = &config.Route{Pod: "worker", Kubectl: []string{"kubectl"}}
+	client := access.Client{Agent: s.Agent, Planes: []config.Target{{Name: "alpha"}}}
+	rejected := false
+	client.Plane = func(config.Target, string, []byte) ([]byte, int) {
+		if rejected {
+			return []byte("unexpected"), 0
+		}
+		rejected = true
+		return nil, 4
+	}
+	s.Call = func(op, id string, body []byte) ([]byte, error) {
+		if op == "show" {
+			return json.Marshal(r)
+		}
+		return client.Call(op, id, body)
+	}
+	if err := s.Deny(r.ID); access.Code(err) != 4 {
+		t.Fatalf("lost conflict: %v", err)
+	}
+}
+
 func TestFailedUnlockLeavesNoReceipt(t *testing.T) {
 	s, r, _ := session(t)
 	s.Call = func(string, string, []byte) ([]byte, error) { return json.Marshal(r) }
@@ -177,6 +224,23 @@ func TestCannotSignWithoutSavingReceipt(t *testing.T) {
 	s.Sign = func(cert.Spec) (string, error) { t.Fatal("signed without a receipt"); return "", nil }
 	if s.Grant(r.ID, 0) == nil {
 		t.Fatal("missing receipt")
+	}
+}
+
+func TestOfflineListIncludesExpiredDeliveredGrantsAcrossResidents(t *testing.T) {
+	s, _, out := session(t)
+	r := receipt.Record{Agent: "jade", ID: "older", State: "delivered", Spec: cert.Spec{Principals: []string{"jade:alpha"}, Before: time.Unix(0, 0)}}
+	if err := s.Store.Save(r, true); err != nil {
+		t.Fatal(err)
+	}
+	s.Call = func(string, string, []byte) ([]byte, error) { return nil, errors.New("offline") }
+	if s.List() == nil {
+		t.Fatal("offline")
+	}
+	for _, want := range []string{"この端末で許可した分だけ", "jade:alpha", "期限切れ", "閉じていない", "--agent jade revoke older"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %s: %s", want, out)
+		}
 	}
 }
 

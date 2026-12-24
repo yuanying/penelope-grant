@@ -20,28 +20,26 @@ import (
 )
 
 type Session struct {
-	Agent  config.Agent
-	CA     config.CA
-	CAs    []config.CA
-	Unlock func() error
-	Store  receipt.Store
-	In     io.Reader
-	Out    io.Writer
-	Call   func(op, id string, input []byte) ([]byte, error)
-	Check  func() error
-	Sign   func(cert.Spec) (string, error)
+	Agent       config.Agent
+	CA          config.CA
+	CAs         []config.CA
+	Unlock      func() error
+	Store       receipt.Store
+	In          io.Reader
+	Out         io.Writer
+	ShowMarkers func(io.Writer) error
+	Call        func(op, id string, input []byte) ([]byte, error)
+	Check       func() error
+	Sign        func(cert.Spec) (string, error)
 }
 
 func (s Session) List() error {
 	// Even an unavailable backend must not hide a possibly delivered grant.
-	records, err := s.Store.Uncertain()
-	for _, r := range records {
-		if _, err := fmt.Fprintf(s.Out, "未確定（渡った扱い） %q/%q %q 期限 %s\n", r.Agent, r.ID, r.Spec.Principals, r.Spec.Before.Local().Format(time.RFC3339)); err != nil {
-			return err
-		}
-	}
-	if err != nil {
+	if err := s.Store.ShowOpen(s.Out, ""); err != nil {
 		return err
+	}
+	if !s.Agent.SSH() {
+		return nil
 	}
 	data, err := s.Call("list", "", nil)
 	if err != nil {
@@ -96,7 +94,8 @@ func (s Session) Deny(id string) error {
 	return s.respond(r, access.Response{Version: 1, ID: id, Kind: r.Kind, Decision: "denied", Reason: reason})
 }
 
-// Retry the exact same bytes once, without another confirmation or signature.
+// The relay already replays the same bytes across control planes. For a
+// direct connection retain the existing single retry on uncertain delivery.
 func (s Session) respond(r access.Request, reply access.Response) error {
 	body, err := json.Marshal(reply)
 	if err != nil {
@@ -110,6 +109,9 @@ func (s Session) respond(r access.Request, reply access.Response) error {
 				return nil
 			}
 			err = errors.New("応答後の申請が一致しません")
+		}
+		if route := s.Agent.Requests; route != nil && (route.Destination == "" || access.Code(err) != 1) {
+			return err
 		}
 	}
 	return fmt.Errorf("再送後も結果を確認できません: %w", err)
@@ -134,7 +136,7 @@ func (s Session) Grant(id string, minutes int) error {
 		return err
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	p := cert.Spec{ID: s.Agent.Name + "/" + r.ID, PublicKey: r.SSH.PublicKey, CA: s.CA.PublicKey, Source: targets[0].Source, From: now.Add(-5 * time.Minute), Before: now.Add(time.Duration(minutes) * time.Minute)}
+	p := cert.Spec{ID: s.Agent.Name + "/" + r.ID, PublicKey: r.SSH.PublicKey, CA: s.CA.PublicKey, Source: strings.Join(targets[0].Source, ","), From: now.Add(-5 * time.Minute), Before: now.Add(time.Duration(minutes) * time.Minute)}
 	reply := access.Response{Version: 1, ID: id, Kind: r.Kind, Decision: "granted", Before: p.Before, SSH: &access.SSHGrant{}}
 	for _, t := range targets {
 		p.Principals = append(p.Principals, s.Agent.Name+":"+t.Name)
@@ -205,6 +207,14 @@ func (s Session) confirm(r access.Request, p cert.Spec, targets []config.Target,
 		review = "済み"
 	}
 	fmt.Fprintf(&view, "\n%s の説明（未確認）\n  理由 %q\n  計画 %q  レビュー %s（自己申告）\n", s.Agent.Name, r.Reason, r.PlanText(), review)
+	if err := s.Store.ShowOpen(&view, s.Agent.Name); err != nil {
+		return err
+	}
+	if s.ShowMarkers != nil {
+		if err := s.ShowMarkers(&view); err != nil {
+			view.WriteString("kube の印の状態が分からない\n")
+		}
+	}
 	fmt.Fprintf(&view, "署名する場合だけ申請 ID %s を入力: ", r.ID)
 	if _, err := io.WriteString(s.Out, view.String()); err != nil {
 		return err

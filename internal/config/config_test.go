@@ -49,6 +49,14 @@ func TestRejectUnsafeConfig(t *testing.T) {
 		"missing admin":             {`"admin": "keeper",`, ""},
 		"admin injection":           {`"keeper"`, `"a;true"`},
 		"resident is admin":         {`"keeper"`, `"operator"`},
+		"overlapping sources":       {`"192.0.2.1/32"`, `["192.0.2.1/32","192.0.2.0/28"]`},
+		"empty sources":             {`"192.0.2.1/32"`, `[]`},
+		"second invalid source":     {`"192.0.2.1/32"`, `["192.0.2.1/32","192.0.2.3/31"]`},
+		"comma in scalar":           {`"192.0.2.1/32"`, `"192.0.2.1/32,192.0.2.2/32"`},
+		"requests on kube-only":     {`"kinds": []`, `"kinds": [],"requests":{"pod":"worker","kubectl":["kubectl"]}`},
+		"null relay destination":    {`"pod": "helper-0"`, `"pod":"helper-0","requests":{"destination":null,"kubectl":["kubectl"],"pod":"worker"}`},
+		"null route":                {`"pod": "helper-0"`, `"pod":"helper-0","requests":null`},
+		"resident as relay login":   {`"pod": "helper-0"`, `"pod":"helper-0","requests":{"pod":"worker","kubectl":["kubectl"],"destination":"operator@192.0.2.2"}`},
 		"missing source":            {`"source": "192.0.2.1/32",`, ""},
 		"shell syntax":              {`"k3s"`, `"k3s;true"`},
 		"root":                      {`"operator"`, `"root"`},
@@ -96,6 +104,24 @@ func TestKubeOnlyNeedsPermissionButNoNodeAccount(t *testing.T) {
 	last.Targets = cfg.Agents[0].Targets
 	if cfg.Validate() == nil {
 		t.Fatal("unexpected node targets")
+	}
+}
+
+func TestRequestRouteDoesNotRequireDeliveryPodOrDestination(t *testing.T) {
+	data, err := os.ReadFile("../../docs/example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := strings.Replace(string(data), `"destination": "admin@192.0.2.1",`, "", 1)
+	raw = strings.Replace(raw, `"pod": "helper-0"`, `"requests":{"kubectl":["kubectl"],"pod":"helper-0"}`, 1)
+	cfg, err := config.Decode([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Kube = nil
+	cfg.Agents = cfg.Agents[:1]
+	if cfg.Validate() == nil {
+		t.Fatal("no route without control planes")
 	}
 }
 

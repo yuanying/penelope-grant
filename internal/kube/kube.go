@@ -15,10 +15,12 @@ import (
 
 	"github.com/yuanying/penelope-grant/internal/cert"
 	"github.com/yuanying/penelope-grant/internal/config"
+	"github.com/yuanying/penelope-grant/internal/receipt"
 	"golang.org/x/crypto/ssh"
 )
 
 type Session struct {
+	Store  receipt.Store
 	Agent  config.Agent
 	Kube   *config.Kube
 	Planes []config.Target
@@ -122,6 +124,11 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 			action = "印を閉じてください"
 		}
 		if _, err := fmt.Fprintf(s.Out, "\n注意: %s\n%s: penelope-grant revoke --kube %s --to %s\n\n", warning, action, name, m.Agent); err != nil {
+			return err
+		}
+	}
+	if s.Store != "" {
+		if err := s.Store.ShowOpen(s.Out, ""); err != nil {
 			return err
 		}
 	}

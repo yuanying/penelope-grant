@@ -42,6 +42,9 @@ func (s Session) ssh(timeout time.Duration, args []string, input []byte) ([]byte
 	var out replyBuffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, 255
+		} // SSH transport timeout, not a local setup error.
 		if exit, ok := err.(*exec.ExitError); ok {
 			return out.body.Bytes(), exit.ExitCode()
 		}
@@ -51,6 +54,11 @@ func (s Session) ssh(timeout time.Duration, args []string, input []byte) ([]byte
 }
 
 const program = "sudo -n /etc/ssh/penelope-grant/penelope-issuer/issuer "
+
+// Admin runs a request on a control plane using the same pinned route as delivery.
+func (s Session) Admin(t config.Target, command string, input []byte) ([]byte, int) {
+	return s.plane(t, command, input, nil, "")
+}
 
 // The admin route and the certificate-only route pin the same host keys.
 func (s Session) plane(t config.Target, command string, input []byte, key *pem.Block, certificate string) ([]byte, int) {

@@ -10,6 +10,7 @@ for key in host admin ca client; do
 done
 echo "[192.0.2.2]:2222 $(ssh-keygen -y -f host)" > known
 printf 'Match User testresident\n  AuthorizedKeysFile .ssh/authorized_keys\n' > conflict
+printf 'Match User testsecond Address 192.0.2.2\n  AuthorizedKeysFile .ssh/authorized_keys\n' > second-conflict
 sudo ip addr add 192.0.2.2/32 dev lo
 # Route the webhook exclusively to a local TLS server on this disposable VM.
 echo '192.0.2.2 hooks.slack.com' | sudo tee -a /etc/hosts >/dev/null
