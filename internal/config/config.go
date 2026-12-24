@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -65,6 +66,27 @@ type Target struct {
 	Rules    []string `json:"rules"`
 }
 
+// Empty and null SSH fields must not look like omitted fields.
+func (a *Agent) UnmarshalJSON(data []byte) error {
+	type plain Agent
+	if err := json.Unmarshal(data, (*plain)(a), json.RejectUnknownMembers(true)); err != nil {
+		return err
+	}
+	if len(a.Kinds) == 0 {
+		var fields struct {
+			User    jsontext.Value `json:"user"`
+			Targets jsontext.Value `json:"targets"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		if fields.User != nil || fields.Targets != nil {
+			return errors.New("kube 専用の住人には user・targets を書けません")
+		}
+	}
+	return nil
+}
+
 func Decode(data []byte) (Config, error) {
 	var c Config
 	if err := json.Unmarshal(data, &c, json.RejectUnknownMembers(true)); err != nil {
@@ -100,6 +122,8 @@ func line(s string) bool {
 
 func ValidName(s string) bool { return name.MatchString(s) }
 
+func (a Agent) SSH() bool { return slices.Equal(a.Kinds, []string{"ssh"}) }
+
 func (c Config) Validate() error {
 	if len(c.CAs) == 0 || len(c.Agents) == 0 {
 		return errors.New("cas と agents は必須です")
@@ -113,12 +137,22 @@ func (c Config) Validate() error {
 	}
 	names, users := map[string]bool{}, map[string]bool{}
 	for i, a := range c.Agents {
-		if a.Name == "kube-issuer" || a.Name == IssuerUser || a.User == IssuerUser || !name.MatchString(a.Name) || names[a.Name] || !user.MatchString(a.User) || users[a.User] || slices.Contains([]string{"root", "ubuntu", "yuanying"}, a.User) {
+		if a.Name == "kube-issuer" || a.Name == IssuerUser || !name.MatchString(a.Name) || names[a.Name] {
 			return fmt.Errorf("agents[%d]: 住人名か専用ユーザーが不正または重複", i)
 		}
-		names[a.Name], users[a.User] = true, true
+		names[a.Name] = true
+		if a.SSH() {
+			if !user.MatchString(a.User) || users[a.User] || slices.Contains([]string{"root", "ubuntu", "yuanying", IssuerUser}, a.User) || len(a.Targets) == 0 || a.Pod == "" || a.Destination == "" {
+				return fmt.Errorf("agents[%d]: ssh の専用ユーザー・対象・申請先を確認してください", i)
+			}
+			users[a.User] = true
+		} else if len(a.Kinds) != 0 || a.User != "" || a.Targets != nil || c.Kube == nil || !slices.ContainsFunc(c.Kube.Permissions, func(p Permission) bool { return p.Agent == a.Name }) {
+			return fmt.Errorf("agents[%d]: kube 専用なら user・targets を省き、権限を設定してください", i)
+		}
 		login, addr, _ := strings.Cut(a.Destination, "@")
-		if login == IssuerUser || !user.MatchString(login) || !ip(addr) || !name.MatchString(a.Namespace) || !name.MatchString(a.Pod) || !slices.Contains(a.Kubectl, "kubectl") || !slices.Equal(a.Kinds, []string{"ssh"}) || len(a.Targets) == 0 {
+		if a.Destination != "" && (login == IssuerUser || !user.MatchString(login) || !ip(addr)) ||
+			!name.MatchString(a.Namespace) || a.Pod != "" && !name.MatchString(a.Pod) ||
+			!slices.Contains(a.Kubectl, "kubectl") && !slices.Contains(a.Kubectl, "/opt/bin/kubectl") {
 			return fmt.Errorf("agents[%d]: 取り寄せ先・種類・対象を確認してください", i)
 		}
 		for _, word := range a.Kubectl {
@@ -126,7 +160,7 @@ func (c Config) Validate() error {
 				return errors.New("kubectl の引数が不正です")
 			}
 		}
-		if slices.ContainsFunc(c.Agents, func(other Agent) bool { return other.User == login }) {
+		if login != "" && slices.ContainsFunc(c.Agents, func(other Agent) bool { return other.User == login }) {
 			return errors.New("申請先の管理ユーザーと専用ユーザーは分けてください")
 		}
 		for _, t := range a.Targets {

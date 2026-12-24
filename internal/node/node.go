@@ -95,13 +95,18 @@ func (s Session) Run(args []string) error {
 		if args[1] == "--all" {
 			req.Op = "all"
 			names = args[2:]
-			if len(names) == 0 {
-				for _, t := range s.Agent.Targets {
-					names = append(names, t.Name)
+			if !s.Agent.SSH() {
+				// No node accounts or SSH receipts; revoke the shared issuer CA below.
+				names = nil
+			} else {
+				if len(names) == 0 {
+					for _, t := range s.Agent.Targets {
+						names = append(names, t.Name)
+					}
 				}
+				// Snapshot before contacting nodes. An unreadable receipt must not prevent an emergency stop.
+				records, result = s.Store.Open(s.Agent.Name)
 			}
-			// Snapshot before contacting nodes. An unreadable receipt must not prevent an emergency stop.
-			records, result = s.Store.Open(s.Agent.Name)
 		} else {
 			var err error
 			names, records, err = s.lookup(args[1], &req)
@@ -132,7 +137,7 @@ func (s Session) Run(args []string) error {
 	}
 	if req.Op == "all" {
 		for _, t := range s.Planes {
-			if len(args) > 2 && !slices.Contains(names, t.Name) {
+			if s.Agent.SSH() && len(args) > 2 && !slices.Contains(names, t.Name) {
 				continue
 			}
 			if err := s.issuer(t, req); err != nil {

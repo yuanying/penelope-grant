@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/yuanying/penelope-grant/internal/access"
@@ -24,7 +25,7 @@ func (m mark) matches(p config.Permission) bool { return m.Agent == p.Agent && m
 
 func (s Session) show() ([]mark, error) {
 	for _, t := range s.Planes {
-		body, code := s.plane(t, "show", nil, "")
+		body, code := s.plane(t, program+"show", nil, nil, "")
 		var marks []mark
 		if code != 0 || json.Unmarshal(body, &marks, json.RejectUnknownMembers(true)) != nil || marks == nil {
 			continue
@@ -48,14 +49,12 @@ func (s Session) List() error {
 		return err
 	}
 	for _, m := range marks {
-		if m.Agent == s.Agent.Name {
-			state := "開いている"
-			if !m.Expires.After(time.Now()) {
-				state = "期限切れ・閉じていない"
-			}
-			if _, err := fmt.Fprintf(s.Out, "kube %s %s %s %s 期限 %s\n", m.ID, m.Agent, m.Permission, state, m.Expires.Local().Format(time.RFC3339)); err != nil {
-				return err
-			}
+		state := "開いている"
+		if !m.Expires.After(time.Now()) {
+			state = "期限切れ・閉じていない"
+		}
+		if _, err := fmt.Fprintf(s.Out, "kube %s %s %s %s 期限 %s\n", m.ID, m.Agent, m.Permission, state, m.Expires.Local().Format(time.RFC3339)); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -94,13 +93,17 @@ func (s Session) Revoke(name string) error {
 	return s.close(p)
 }
 
-func (s Session) RevokeAll() error {
+func (s Session) RevokeAll(agents []config.Agent) error {
 	var result error
 	if s.Kube != nil {
 		for _, p := range s.Kube.Permissions {
-			if p.Agent == s.Agent.Name {
-				result = errors.Join(result, s.close(p))
+			i := slices.IndexFunc(agents, func(a config.Agent) bool { return a.Name == p.Agent })
+			if i < 0 {
+				result = errors.Join(result, fmt.Errorf("%s: 住人が設定にありません", p.Agent))
+				continue
 			}
+			s.Agent = agents[i]
+			result = errors.Join(result, s.close(p))
 		}
 	}
 	return result
@@ -108,7 +111,7 @@ func (s Session) RevokeAll() error {
 
 func (s Session) close(p config.Permission) error {
 	for _, t := range s.Planes {
-		body, code := s.plane(t, "revoke "+p.Agent+" "+p.Name, nil, "")
+		body, code := s.plane(t, program+"revoke "+p.Agent+" "+p.Name, nil, nil, "")
 		if code == 4 {
 			// Never retry a confirmed reopening on another machine.
 			var m mark
@@ -124,10 +127,10 @@ func (s Session) close(p config.Permission) error {
 			continue
 		}
 		_, reportErr := fmt.Fprintf(s.Out, "%s %s: 閉じた %s\n", p.Agent, p.Name, time.Now().Format(time.RFC3339))
-		if s.patch(p, nil, false) {
-			s.notify()
+		if s.patch(t, p, nil, false) {
+			s.notify(t)
 		} else {
-			_, err := fmt.Fprintf(s.Out, "閉じた。届け先 %s の掃除は残っている\n", s.Agent.Destination)
+			_, err := fmt.Fprintf(s.Out, "閉じた。届け先 %s の掃除は残っている\n", s.destination(t))
 			reportErr = errors.Join(reportErr, err)
 		}
 		_, err := fmt.Fprintln(s.Out, p.AfterClose)

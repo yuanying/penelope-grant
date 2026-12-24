@@ -290,9 +290,10 @@ class Node:
             self.shell = str(self.program)
             self.config = self.root / 'kube.json'
             self.credential = self.root / 'credential'
+            self.kubeconfig = self.root / 'kubeconfig'
             for path in (*self.notify_modes, self.sudo):
                 del self.modes[path]
-            self.modes.update({self.program: 0o755, self.config: 0o644})
+            self.modes.update({self.program: 0o755, self.config: 0o644, self.kubeconfig: 0o600})
         self.old = {}
         self.uid = None
 
@@ -315,6 +316,9 @@ class Node:
             self.old[self.revoked] = b''.join(line + b'\n' for line in lines)
             errors = []
             for path, mode in self.modes.items():
+                # Older deployments have no delivery kubeconfig.
+                if self.issuer and path == self.kubeconfig and str(path) not in meta['files']:
+                    continue
                 # An older deployment may predate notifications entirely.
                 if path in self.notify_modes and str(self.unit) not in meta['files']:
                     continue
@@ -473,6 +477,19 @@ class Node:
             settings['permissions'] = [dict(agent=p['agent'], name=p['name']) for p in kube['permissions']]
             files[self.program] = self.req['Issuer'].encode()
             files[self.config] = json.dumps(settings, sort_keys=True, indent=2).encode()
+            host = kube['server']
+            if ':' in host:
+                host = f'[{host}]'
+            files[self.kubeconfig] = json.dumps({
+                'apiVersion': 'v1', 'kind': 'Config',
+                'clusters': [{'name': 'api', 'cluster': {
+                    'server': f"https://{host}:{kube['port']}",
+                    'certificate-authority': '/etc/kubernetes/pki/ca.crt',
+                }}],
+                'users': [{'name': 'issuer', 'user': {'tokenFile': str(self.credential)}}],
+                'contexts': [{'name': 'delivery', 'context': {'cluster': 'api', 'user': 'issuer'}}],
+                'current-context': 'delivery',
+            }, indent=2).encode()
             return uid, files
         unit = f'''[Unit]
 Description=SSH access notifications for {self.user}

@@ -59,14 +59,14 @@ cd ~/src/penelope-grant
 
 ### 3. 設定を書く
 
-[架空の完全な JSON 例](docs/example.json) を参照し、`$PENELOPE_GRANT_CONFIG/grant.json` を作って非公開側でレビューし、コミットします。**例の公開鍵をそのまま信用しないでください。** トップレベルの `kube` だけ省略できます。未知の項目、重複したキー、空の表、型の違いはエラーです。
+[架空の完全な JSON 例](docs/example.json) を参照し、`$PENELOPE_GRANT_CONFIG/grant.json` を作って非公開側でレビューし、コミットします。**例の公開鍵をそのまま信用しないでください。** SSH だけならトップレベルの `kube` は不要です。未知の項目、重複したキー、型の違いはエラーです。
 
 | 場所 | 書く内容 |
 | --- | --- |
 | `cas[]` | `label` と `public_key`。Mac ごとに 1 行分の `sk-ecdsa-sha2-nistp256@openssh.com` 公開鍵。ラベルも鍵も重複不可 |
-| `agents[]` | `name` は住人名、`user` はノードの専用ユーザー。どちらも住人間で重複不可。root、標準の管理ユーザー、所有者のアカウントは不可。`kinds` は `["ssh"]` |
+| `agents[]`（SSH を渡す住人） | `name` は住人名、`user` はノードの専用ユーザー。どちらも住人間で重複不可。root、標準の管理ユーザー、所有者のアカウントは不可。`kinds` は `["ssh"]` |
 | 申請先 | `destination` は `ログイン名@IP`。`kubectl` はコマンドを単語ごとに並べた配列。シェルの展開は不可。`namespace` と `pod` も指定 |
-| 各住人の `targets[]` | `name`、本人のログイン名 `admin`、IP の `address`、数値の `port`、照合済みの `host_keys`（公開鍵を注釈なしで 1 本ずつ）。同じ住人の中で対象名と IP は重複不可 |
+| SSH を渡す住人の `targets[]` | `name`、本人のログイン名 `admin`、IP の `address`、数値の `port`、照合済みの `host_keys`（公開鍵を注釈なしで 1 本ずつ）。同じ住人の中で対象名と IP は重複不可 |
 | 対象の制約 | `source` は対象から見える送り元の CIDR。`group` が `single` なら単独のみ。それ以外は同じ組・同じ送り元の 1〜8 台をまとめられる。`warning` は本人向けの警告、`rules` は住人にも返す決まりの配列。秘密は入れない |
 
 ラベル、住人名、対象名、組、名前空間、Pod 名は英小文字・数字・ハイフンで 1〜63 文字、両端は英数字です。公開鍵は種類と Base64 を空白一つで区切ります。`user` と `admin` は英小文字または `_` で始まり、英小文字・数字・`_`・`-` で 32 文字以内です。専用ユーザーを管理用や取り寄せ用のログイン名に使えません。対象のホスト鍵はその機械の画面か照合済みの SSH で読みます。`source` には NAT 後の値を使い、同一ホスト内だけ違う場合はその対象を `single` にします。
@@ -78,11 +78,13 @@ ssh -T -a -S none -o StrictHostKeyChecking=yes admin@192.0.2.1 \
   sudo -n k3s kubectl --context=default -n lab exec -i helper-0 -c backend -- penelope-access list
 ```
 
-**両方の Mac でコードを更新・ビルドしてから** `kube` を追加します。古い版は未知の欄を断り、緊急の取り消しもできなくなるためです。住人名 `kube-issuer` と `penelope-issuer`、ログイン名 `penelope-issuer` は予約です。
+**両方の Mac でコードを更新・ビルドしてから** `kube` や kubectl 専用の住人を追加します。古い版は未知の欄を断り、緊急の取り消しもできなくなるためです。住人名 `kube-issuer` と `penelope-issuer`、ログイン名 `penelope-issuer` は予約です。
 
+- kubectl 専用の住人（例の `jade`）は `kinds: []` とし、`user` と `targets` を書かず、`kube.permissions` に少なくとも 1 組登録します。`namespace` と `kubectl` は必須です。`pod` は省略できます。この住人には申請の `grant`・`deny`・申請 ID の `revoke`、ノードの `deploy`・`undeploy`・`notify-test` は使えません。
+- 専用の住人だけは `destination` も省けます。その場合、本人の管理用 SSH と設定のホスト鍵で、発行に使う台で書き込みの事前確認と配送を行い、閉鎖に応答した台で掃除します。`kubectl` には例のように `/opt/bin/kubectl` と発行役用の `--kubeconfig` を指定します。
 - `kube.cluster` はクラスタ名、`control_plane` は登録済み対象名の配列（発行に使う順）。同じ名前の管理用 SSH 接続先・ホスト鍵は住人間で揃えます。発行役のために住人の SSH 対象を増やさないでください。
 - `server` と `port` は API server の IP と HTTPS ポート。`namespace` は発行専用の名前空間です。
-- `permissions[]` は `agent` と `name`（権限名、40 文字以内）の表です。`<agent>-<name>` を ServiceAccount と印（空の Secret）の共通名にし、重複を断ります。届け先は住人の取り寄せ先の名前空間にある `secret` のキー `name`。`context` は利用時の名前、`description` と `after_close` は権限の説明と閉じた後の確認事項です。申請の `kinds` は変えません。
+- `permissions[]` は `agent` と `name`（権限名、40 文字以内）の表です。`<agent>-<name>` を ServiceAccount と印（空の Secret）の共通名にし、重複を断ります。届け先は住人の `namespace` にある `secret` のキー `name`。`context` は利用時の名前、`description` と `after_close` は権限の説明と閉じた後の確認事項です。申請の `kinds` は変えません。
 
 ### 4. Slack の通知先を用意する
 
@@ -159,9 +161,11 @@ sudo -n kubectl --kubeconfig=/etc/kubernetes/admin.conf -n windows get secret is
 sudo -n "$program" show
 ```
 
-撤去は全ての印を閉じてから `penelope-grant --agent iris undeploy-issuer alpha`。資格ファイルも消し、失効一覧は残します。設定から対象・権限を外す前に旧設定で作業します。
+配送用に `deploy-issuer` は同じディレクトリに root 所有・0600 の `kubeconfig` を置きます。資格そのものは書かず、`tokenFile` で隣の `credential` を参照します。CA は既存の `/etc/kubernetes/pki/ca.crt` です。配送する場合は全台で再配布し、発行役には対象の受け取り用 Secret だけの get・patch を追加します。管理ユーザーが例のコマンドを sudo で実行できることも確認します。
 
-**CA 漏洩時**の `revoke --all` は住人のほか発行の口にも設定・配布済みの CA を失効登録し接続を切ります。対象省略時は全 control plane、指定時は該当する台だけです。未配布・到達不能・更新失敗は閉鎖未確認です。再配布でも失効は戻りません。CA 交換時は発行の口も配り直します。**CA の失効だけでは既発行の token は失効しません。** `revoke --all` は対象の指定にかかわらず、その住人の全権限の印も閉じます。台ごとの結果とは別に各権限の結果を確認してください。発行役自体の漏洩なら発行用の ServiceAccount と資格の Secret を作り直し、渡した側の ServiceAccount も作り直します。
+撤去は全ての印を閉じてから `penelope-grant --agent iris undeploy-issuer alpha`。資格ファイルと `kubeconfig` も消し、失効一覧は残します。設定から対象・権限を外す前に旧設定で作業します。
+
+**CA 漏洩時**の `revoke --all` は住人のほか発行の口にも設定・配布済みの CA を失効登録し接続を切ります。SSH を渡す住人では対象省略時は全 control plane、指定時は該当する台だけです。未配布・到達不能・更新失敗は閉鎖未確認です。再配布でも失効は戻りません。CA 交換時は発行の口も配り直します。**CA の失効だけでは既発行の token は失効しません。** `revoke --all` は対象の指定にかかわらず、**全住人の全権限の印**も閉じます。kubectl 専用の住人を選んでも全 control plane の発行の口と全員の印を閉じますが、ノードの SSH は閉じていないため失敗で終わります。続けて `penelope-grant --agent iris revoke --all` を実行してください。台ごとの結果とは別に各権限の結果を確認してください。発行役自体の漏洩なら発行用の ServiceAccount と資格の Secret を作り直し、渡した側の ServiceAccount も作り直します。
 
 #### 発行役の呼び出し規約
 
@@ -215,7 +219,7 @@ iris の説明（未確認）
 
 ### kubectl の権限を渡す・閉じる
 
-発行の口を配り、届け先には空の Secret を用意して、該当キーを使う側だけにマウントします。管理用 SSH から設定の `kubectl` で Secret の GET・PATCH と Pod の annotation 更新が必要です。端末・sudo・API の記録に入出力や本文を残さないでください。申請や Mac の控えは使いません。
+発行の口を配り、届け先には空の Secret を用意して、該当キーを使う側だけにマウントします。管理用 SSH から設定の `kubectl` で Secret の GET・PATCH が必要です。`pod` を書く場合は Pod の annotation 更新も必要です。端末・sudo・API の記録に入出力や本文を残さないでください。申請や Mac の控えは使いません。
 
 ```sh
 penelope-grant --ca demo kube repair --to iris --for 1h
@@ -225,9 +229,11 @@ penelope-grant revoke mac-20260101-abcd
 penelope-grant revoke --kube repair --to iris
 ```
 
-1. `--for` は既定 1 時間、`10m`〜`8h`（秒単位）。既存の印がなく、届け先に server-side dry run が通ることを先に確かめます。版、住人、権限と説明、期限、発行先、届け先を確認し、許す場合だけ権限名を入力して Touch ID に応じます。使い捨て鍵の証明書は前後 5 分、発行の命令だけを許します。
-2. 発行は `control_plane` の先頭だけです。別の台は命令の末尾に `--plane 対象名` を付けて選びます。25 秒で接続を切り、別の台にも再発行しません。token は SSH の標準入力から Secret の該当キーだけに書きます。Pod の更新通知が失敗したら反映まで約 90 秒待ちます。「渡した」は印の ID が一致したという意味です。住人に context と期限を伝えます。
-3. `list` は申請と別に、選んだ住人の印と期限を示します。期限切れでも印は残るので必ず閉じます。発行・書き込みが失敗や結果不明なら自動で閉鎖を試みます（既存の印で断られた場合は消しません）。中断や最後の確認失敗は渡ったものと扱い、再発行せず `list` と `revoke` で確認します。「渡している間に閉じられた」なら別の印がないかも見ます。
+**同じ権限を二人に同時に渡さないでください。** もう一人に同じ権限の印があると、期限切れでも署名前に住人と期限を示しますが、自動では断りません。交代時は先に閉じ、確認事項を済ませてから、例えば `penelope-grant --ca demo kube repair --to jade --plane alpha` で渡します。
+
+1. `--for` は既定 1 時間、`10m`〜`8h`（秒単位）。同じ住人・権限の印がなく、届け先に server-side dry run が通ることを先に確かめます。版、住人、権限と説明、期限、発行先、届け先を確認し、許す場合だけ権限名を入力して Touch ID に応じます。使い捨て鍵の証明書は前後 5 分、発行の命令だけを許します。
+2. 発行は `control_plane` の先頭だけです。別の台は命令の末尾に `--plane 対象名` を付けて選びます。25 秒で接続を切り、別の台にも再発行しません。token は SSH の標準入力から Secret の該当キーだけに書きます。`pod` がなければ通知せず、反映まで最長 90 秒待ちます。通知失敗時も約 90 秒待ちます。「渡した」は印の ID が一致したという意味です。住人に context と期限を伝えます。
+3. `list` は SSH を渡す住人ならその申請を先に表示し、どの住人を選んでも全員の印と期限を示します。kubectl 専用なら申請は取り寄せません。発行役が未配布などで印を確認できないときは、申請の結果は残し、窓の状態が分からないと示して非ゼロで終了します。期限切れでも印は残るので必ず閉じます。発行・書き込みが失敗や結果不明なら自動で閉鎖を試みます（既存の印で断られた場合は消しません）。中断や最後の確認失敗は渡ったものと扱い、再発行せず `list` と `revoke` で確認します。「渡している間に閉じられた」なら別の印がないかも見ます。
 4. **閉鎖には CA もクリーンな checkout も不要です。** 発行役が印を消し、30 秒後にも無いと確かめたら「閉じた」と時刻が出ます。届け先が落ちていても閉じられます。掃除が残ったキーは次回上書きされます。最後に `after_close` の指示を確認します。既に開いた watch は続くことがあります。
 5. 状態が分からない・閉じられない場合は管理用 SSH、ホスト鍵、sudo、発行役と API の状態を確認し、名指しで閉じます。別の発行の印が出たら、その ID と期限を確認してから判断します。届け先の 401 やファイルの有無は閉鎖の証明になりません。掃除と新しい発行が重なると新しいキーも消えうるので、両方の Mac で操作を重ねないでください。
 

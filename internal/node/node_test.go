@@ -94,6 +94,24 @@ func TestMissingReceiptUsesHistoricalShowButNeverItsDestination(t *testing.T) {
 	}
 }
 
+func TestKubeOnlyEmergencyStopRevokesSharedIssuerCAOnEveryPlane(t *testing.T) {
+	s, _ := fixture(t)
+	s.Agent = config.Agent{Name: "jade"}
+	s.Kube = &config.Kube{Cluster: "demo"}
+	s.Planes = []config.Target{{Name: "alpha"}, {Name: "beta"}}
+	var closed []string
+	s.remote = func(target config.Target, req request) error {
+		if req.Op != "all" || req.User != config.IssuerUser || len(req.CAs) == 0 {
+			t.Fatal("expected issuer CA revocation")
+		}
+		closed = append(closed, target.Name)
+		return nil
+	}
+	if err := s.Run([]string{"revoke", "--all"}); err != nil || strings.Join(closed, " ") != "alpha beta" {
+		t.Fatal(closed, err)
+	}
+}
+
 func TestEmergencyRevokeNeedsNeitherBackendNorCASecret(t *testing.T) {
 	s, r := fixture(t)
 	if err := s.Store.Save(r, true); err != nil {

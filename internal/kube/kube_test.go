@@ -29,6 +29,8 @@ func example() Session {
 func TestIssueOnceAndContainToken(t *testing.T) {
 	for mode, want := range map[string]string{
 		"ok":                     "show probe issue write notify show",
+		"plane":                  "show probe issue write show",
+		"plane denied":           "show probe",
 		"probe failed":           "show probe",
 		"unknown":                "show probe issue close clean notify",
 		"invalid token":          "show probe issue close clean notify",
@@ -39,6 +41,12 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 	} {
 		t.Run(mode, func(t *testing.T) {
 			s := example()
+			plane := ""
+			if strings.HasPrefix(mode, "plane") {
+				plane = "beta"
+				s.Agent.Destination, s.Agent.Pod = "", ""
+				s.Planes[1].Admin = "keeper"
+			}
 			_, key, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				t.Fatal(err)
@@ -50,6 +58,17 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 			s.CA = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(ca.PublicKey())))
 			var id string
 			s.Sign = func(p cert.Spec) (string, error) {
+				if mode == "plane denied" {
+					t.Fatal("signed without write access")
+				}
+				if mode == "plane" {
+					view := fmt.Sprint(s.Out)
+					for _, word := range []string{"届け先 beta", "jade", "閉じていない", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Local().Format(time.RFC3339)} {
+						if !strings.Contains(view, word) {
+							t.Fatalf("missing %s before signing", word)
+						}
+					}
+				}
 				id = strings.TrimPrefix(p.ID, "kube/iris/")
 				if !strings.HasPrefix(id, "mac-") || p.Command != "issue iris repair 3600 "+id || p.Principals[0] != "kube-issuer:demo" || p.Before.Sub(p.From) != 10*time.Minute {
 					t.Fatal("wrong signing scope")
@@ -75,8 +94,15 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				if strings.Contains(cmd, secret) || strings.Contains(cmd, encoded) {
 					t.Fatal("token in argv")
 				}
+				if plane != "" && strings.Contains(cmd, "patch secret") && (!strings.Contains(cmd, "-l keeper 192.0.2.3 cat | kubectl") || !strings.Contains(cmd, "-oHostKeyAlias=target")) {
+					t.Fatal("wrong delivery route")
+				}
 				switch {
 				case strings.HasSuffix(cmd, " show"):
+					if mode == "plane" && id == "" {
+						steps = append(steps, "show")
+						return []byte("[" + strings.Replace(marker, "iris", "jade", 1) + "]"), 0
+					}
 					steps = append(steps, "show")
 					if id == "" || mode == "closed during delivery" {
 						return []byte("[]"), 0
@@ -88,10 +114,10 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 						t.Fatal("probe did not attempt a write")
 					}
 					steps = append(steps, "probe")
-					if mode == "probe failed" {
+					if mode == "probe failed" || mode == "plane denied" {
 						return nil, 1
 					}
-				case strings.Contains(cmd, "penelope-issuer 192.0.2.2"):
+				case plane == "" && strings.Contains(cmd, "penelope-issuer 192.0.2.2"), plane != "" && strings.Contains(cmd, "penelope-issuer 192.0.2.3"):
 					steps = append(steps, "issue")
 					if timeout != 25*time.Second {
 						t.Fatal("unbounded issue")
@@ -129,13 +155,17 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				}
 				return nil, 0
 			}
-			err = s.Grant("repair", time.Hour, "")
+			err = s.Grant("repair", time.Hour, plane)
 			view := fmt.Sprint(s.Out, err)
 			if strings.Contains(view, secret) || strings.Contains(view, encoded) {
 				t.Fatal("token in output or error")
 			}
 
-			if strings.Join(steps, " ") != want || (err == nil) != (mode == "ok") || strings.Contains(view, "渡した") != (mode == "ok") {
+			ok := mode == "ok" || mode == "plane"
+			if mode == "plane" && !strings.Contains(view, "90 秒") {
+				t.Fatal("no projection delay warning")
+			}
+			if strings.Join(steps, " ") != want || (err == nil) != ok || strings.Contains(view, "渡した") != ok {
 				t.Fatalf("%v: %s", steps, view)
 			}
 		})
