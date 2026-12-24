@@ -20,11 +20,20 @@ git clone git@github.com:yuanying/penelope-grant-config.git
 cd penelope-grant
 # 両方の内容・履歴を確認してから
 make build
-pg=$PWD/bin/penelope-grant
-cfg=$HOME/src/penelope-grant-config
+mkdir -p ~/bin
+ln -s "$PWD/bin/penelope-grant" ~/bin/penelope-grant
 ```
 
-二つは親子にせず、控えの場所（`~/.local/state/penelope-grant/`）とも分けます。変数 `pg` と `cfg` は端末を開くたびに設定してください。バイナリは `bin/` から移しません。公開リポジトリにはコードだけ、**実際の値と環境固有の手順は非公開の `penelope-grant-config` とその README だけ**に置きます。鍵の参照と秘密はどちらにも入れません。
+二つは親子にせず、控えの場所（`~/.local/state/penelope-grant/`）とも分けます。コードの版を確認するため、バイナリは checkout の `bin/` から移しません。`~/bin` にはコピーせず、上のようにシンボリックリンクを張ります。公開リポジトリにはコードだけ、**実際の値と環境固有の手順は非公開の `penelope-grant-config` とその README だけ**に置きます。鍵の参照と秘密はどちらにも入れません。
+
+シェルの設定（zsh なら `~/.zshrc`）に次の行を追加し、新しい端末を開きます。`~/bin` がすでに PATH にあれば 1 行目は不要です。
+
+```sh
+export PATH="$HOME/bin:$PATH"
+export PENELOPE_GRANT_CONFIG="$HOME/src/penelope-grant-config"
+```
+
+`PENELOPE_GRANT_CONFIG` には、ファイルではなく設定リポジトリのルートを指定します。`penelope-grant --config /path/to/config list` のように指定すると `--config` が優先されます。空文字は未指定として扱い、どちらも指定しなければエラーになります。
 
 自動更新やバイナリ配布はありません。各 Mac で両方の差分を見てから checkout を更新し、コードを更新したら `make build` をやり直します。許可の際に GitHub への接続は不要です。開発用の確認は `make help`、`make test`、試験鍵での OpenSSH との接続部分の確認は `make test-openssh` です。
 
@@ -50,7 +59,7 @@ cd ~/src/penelope-grant
 
 ### 3. 設定を書く
 
-[架空の完全な JSON 例](docs/example.json) を参照し、`$cfg/grant.json` を作って非公開側でレビューし、コミットします。**例の公開鍵をそのまま信用しないでください。** SSH だけならトップレベルの `kube` は不要です。未知の項目、重複したキー、型の違いはエラーです。
+[架空の完全な JSON 例](docs/example.json) を参照し、`$PENELOPE_GRANT_CONFIG/grant.json` を作って非公開側でレビューし、コミットします。**例の公開鍵をそのまま信用しないでください。** SSH だけならトップレベルの `kube` は不要です。未知の項目、重複したキー、型の違いはエラーです。
 
 | 場所 | 書く内容 |
 | --- | --- |
@@ -91,7 +100,7 @@ Ubuntu 24.04 / Debian 13（amd64・arm64）で、OpenSSH サーバー（`ssh.ser
 2. 下のように **1 台ずつ**実行します。コード・設定とも確認したコミットのままにします。実行前の差分で UID・HOME・CA・principal・sudo・sshd を確認し、90 秒以内に対象名を入力します。やめるときは空で Enter。例は版・CA 表示と差分の一部を省略しています。
 
 ```sh
-"$pg" --config "$cfg" --agent iris deploy alpha
+penelope-grant --agent iris deploy alpha
 ```
 
 ```text
@@ -114,7 +123,7 @@ Slack Incoming Webhook URL（非表示）:
 5. 以下の試験でチャンネルに `iris:alpha test` と時刻が届くことを確認します。管理接続が通り、許可前・別の対象・別のユーザー・期限後のログインが拒否されること、許可中だけ sudo が使え、下の取り消しで既存接続も切れること、実際のログインと終了も通知されることを確認してから次へ進みます。
 
 ```sh
-"$pg" --config "$cfg" --agent iris notify-test alpha
+penelope-grant --agent iris notify-test alpha
 ```
 
 通知サービス `penelope-grant-notify-operator.service`（末尾は専用ユーザー名）は sshd と独立して動きます。認証した接続ごとに、住人と対象、`login`（認証時）または `end`（接続ごとの sshd の終了を検出した時）、UTC 時刻、送り元 IP とポート、証明書 ID と鍵の指紋を知らせます。認証方式や記録の書式が想定と違って詳細を読めない場合も、開始と終了を `details=unparsed` とともに知らせるので、ノードの journal を確認してください。`ssh -N` を含み、多重化したコマンドごとには鳴りません。sudo の引数やコマンドは送りません。
@@ -124,8 +133,8 @@ Slack Incoming Webhook URL（非表示）:
 **URL を替えるとき**は新しい Webhook を用意して、対象ごとに次を実行します。古い URL は表示されません。未送信分も新しい宛先に届きます。到着を確認して古い Webhook を Slack 側で削除します。漏えいが疑われる場合は先に削除してください。
 
 ```sh
-"$pg" --config "$cfg" --agent iris deploy alpha --rotate-webhook
-"$pg" --config "$cfg" --agent iris notify-test alpha
+penelope-grant --agent iris deploy alpha --rotate-webhook
+penelope-grant --agent iris notify-test alpha
 ```
 
 開発者向けの `make test-node` は使い捨ての GitHub ホストランナー専用です。実際の sshd 設定とユーザーを変更するので、手元や運用中のホストでは実行しません。
@@ -137,7 +146,7 @@ Slack Incoming Webhook URL（非表示）:
 control plane で上の住人用の配布・接続確認を済ませ、**1 台ずつ**次を実行します。住人と同じ `/etc/ssh` のロック、差分確認、`sshd -t` と実効設定検査、管理用 SSH の再接続と失敗時の取り消しを使います。
 
 ```sh
-"$pg" --config "$cfg" --agent iris deploy-issuer alpha
+penelope-grant --agent iris deploy-issuer alpha
 ```
 
 `penelope-issuer` は sudo なし、転送・TTY なしで、ログインシェルは `/etc/ssh/penelope-grant/penelope-issuer/issuer` です。同じ CA でも principal は `kube-issuer:demo` だけを通します。Python 3.10 以降と、専用ユーザーが読める `/etc/kubernetes/pki/ca.crt`、設定 IP を SAN に持つ API 証明書が必要です。
@@ -154,9 +163,9 @@ sudo -n "$program" show
 
 配送用に `deploy-issuer` は同じディレクトリに root 所有・0600 の `kubeconfig` を置きます。資格そのものは書かず、`tokenFile` で隣の `credential` を参照します。CA は既存の `/etc/kubernetes/pki/ca.crt` です。配送する場合は全台で再配布し、発行役には対象の受け取り用 Secret だけの get・patch を追加します。管理ユーザーが例のコマンドを sudo で実行できることも確認します。
 
-撤去は全ての印を閉じてから `"$pg" --config "$cfg" --agent iris undeploy-issuer alpha`。資格ファイルと `kubeconfig` も消し、失効一覧は残します。設定から対象・権限を外す前に旧設定で作業します。
+撤去は全ての印を閉じてから `penelope-grant --agent iris undeploy-issuer alpha`。資格ファイルと `kubeconfig` も消し、失効一覧は残します。設定から対象・権限を外す前に旧設定で作業します。
 
-**CA 漏洩時**の `revoke --all` は住人のほか発行の口にも設定・配布済みの CA を失効登録し接続を切ります。SSH を渡す住人では対象省略時は全 control plane、指定時は該当する台だけです。未配布・到達不能・更新失敗は閉鎖未確認です。再配布でも失効は戻りません。CA 交換時は発行の口も配り直します。**CA の失効だけでは既発行の token は失効しません。** `revoke --all` は対象の指定にかかわらず、**全住人の全権限の印**も閉じます。kubectl 専用の住人を選んでも全 control plane の発行の口と全員の印を閉じますが、ノードの SSH は閉じていないため失敗で終わります。続けて `"$pg" --config "$cfg" --agent iris revoke --all` を実行してください。台ごとの結果とは別に各権限の結果を確認してください。発行役自体の漏洩なら発行用の ServiceAccount と資格の Secret を作り直し、渡した側の ServiceAccount も作り直します。
+**CA 漏洩時**の `revoke --all` は住人のほか発行の口にも設定・配布済みの CA を失効登録し接続を切ります。SSH を渡す住人では対象省略時は全 control plane、指定時は該当する台だけです。未配布・到達不能・更新失敗は閉鎖未確認です。再配布でも失効は戻りません。CA 交換時は発行の口も配り直します。**CA の失効だけでは既発行の token は失効しません。** `revoke --all` は対象の指定にかかわらず、**全住人の全権限の印**も閉じます。kubectl 専用の住人を選んでも全 control plane の発行の口と全員の印を閉じますが、ノードの SSH は閉じていないため失敗で終わります。続けて `penelope-grant --agent iris revoke --all` を実行してください。台ごとの結果とは別に各権限の結果を確認してください。発行役自体の漏洩なら発行用の ServiceAccount と資格の Secret を作り直し、渡した側の ServiceAccount も作り直します。
 
 #### 発行役の呼び出し規約
 
@@ -175,10 +184,10 @@ sudo -n "$program" show
 共通オプションは命令の**前**に置きます。住人が複数なら `--agent`（`--to` や印の ID で住人が決まる場合は不要）、CA が複数なら署名時に `--ca` が必要です。
 
 ```sh
-"$pg" --config "$cfg" --agent iris list
-"$pg" --config "$cfg" --agent iris --ca demo --minutes 30 grant req-7
+penelope-grant --agent iris list
+penelope-grant --agent iris --ca demo --minutes 30 grant req-7
 # 別の申請を断る場合
-"$pg" --config "$cfg" --agent iris deny req-8
+penelope-grant --agent iris deny req-8
 ```
 
 `list` は未確定の控え、保留中の申請と直近の履歴を表示します。申請期限は作成から 24 時間です。`grant` の署名内容は次のように表示されます（版と指紋は省略）。
@@ -213,14 +222,14 @@ iris の説明（未確認）
 発行の口を配り、届け先には空の Secret を用意して、該当キーを使う側だけにマウントします。管理用 SSH から設定の `kubectl` で Secret の GET・PATCH が必要です。`pod` を書く場合は Pod の annotation 更新も必要です。端末・sudo・API の記録に入出力や本文を残さないでください。申請や Mac の控えは使いません。
 
 ```sh
-"$pg" --config "$cfg" --ca demo kube repair --to iris --for 1h
-"$pg" --config "$cfg" --agent iris list
+penelope-grant --ca demo kube repair --to iris --for 1h
+penelope-grant --agent iris list
 # 次のどちらか。ID は list に出たものを使う
-"$pg" --config "$cfg" revoke mac-20260101-abcd
-"$pg" --config "$cfg" revoke --kube repair --to iris
+penelope-grant revoke mac-20260101-abcd
+penelope-grant revoke --kube repair --to iris
 ```
 
-**同じ権限を二人に同時に渡さないでください。** もう一人に同じ権限の印があると、期限切れでも署名前に住人と期限を示しますが、自動では断りません。交代時は先に閉じ、確認事項を済ませてから、例えば `"$pg" --config "$cfg" --ca demo kube repair --to jade --plane alpha` で渡します。
+**同じ権限を二人に同時に渡さないでください。** もう一人に同じ権限の印があると、期限切れでも署名前に住人と期限を示しますが、自動では断りません。交代時は先に閉じ、確認事項を済ませてから、例えば `penelope-grant --ca demo kube repair --to jade --plane alpha` で渡します。
 
 1. `--for` は既定 1 時間、`10m`〜`8h`（秒単位）。同じ住人・権限の印がなく、届け先に server-side dry run が通ることを先に確かめます。版、住人、権限と説明、期限、発行先、届け先を確認し、許す場合だけ権限名を入力して Touch ID に応じます。使い捨て鍵の証明書は前後 5 分、発行の命令だけを許します。
 2. 発行は `control_plane` の先頭だけです。別の台は命令の末尾に `--plane 対象名` を付けて選びます。25 秒で接続を切り、別の台にも再発行しません。token は SSH の標準入力から Secret の該当キーだけに書きます。`pod` がなければ通知せず、反映まで最長 90 秒待ちます。通知失敗時も約 90 秒待ちます。「渡した」は印の ID が一致したという意味です。住人に context と期限を伝えます。
@@ -231,10 +240,10 @@ iris の説明（未確認）
 ### SSH の許可を取り消す
 
 ```sh
-"$pg" --config "$cfg" --agent iris revoke req-7
+penelope-grant --agent iris revoke req-7
 # 緊急時。対象を省くと、この住人の設定にある全台
-"$pg" --config "$cfg" --agent iris revoke --all alpha
-"$pg" --config "$cfg" --agent iris revoke --all
+penelope-grant --agent iris revoke --all alpha
+penelope-grant --agent iris revoke --all
 ```
 
 署名した Mac では控えを使い、申請先に接続しません。控えが無い場合だけ `show` から申請の公開鍵と対象名を取ります。接続先は手元の設定で決めます。申請先にも届かなければ `--all` を使います。CA の秘密鍵は不要です。
@@ -258,7 +267,7 @@ alpha: 閉じた
 まず開いた許可を取り消し、終了の通知を確認します。通知サービス・URL・未送信分も消えるためです。管理用 SSH を残して 1 台ずつ実行します。使わなくなった Webhook は Slack 側でも削除してください。
 
 ```sh
-"$pg" --config "$cfg" --agent iris undeploy alpha
+penelope-grant --agent iris undeploy alpha
 ```
 
 対象名を確認すると新しい認証を止め、残るセッションを終了し、管理記録と合う専用ユーザー・空の HOME・sudo・sshd・公開鍵と principal を取り除きます。**失効一覧とその管理記録は残します**。再配布で失効済みの鍵が使えるようになるのを防ぐためです。
@@ -268,7 +277,7 @@ OS の入れ直しで失効一覧も失ったら、古い証明書が復活し�
 ## 困ったとき
 
 - **通知が来ない**: 新しい許可は出さず、`notify-test`、管理用 SSH での `systemctl is-active penelope-grant-notify-operator.service`、sshd の認証成功記録、DNS・HTTPS・チャンネルを確認します。URL は表示せず、不明なら交換します。通知が無いことは未接続の証拠にはなりません。
-- **署名できない**: `git status` と `git -C "$cfg" status`、ビルド時の版、設定の `grant.json` が追跡済みか、CA のラベルと公開鍵、時計、Touch ID を確認します。変更は確認してからコミットし直し、再ビルドします。SSH 越しには署名しません。期限が来たら別の Mac を使います。両方使えなければ本人が自分の SSH で作業します。
+- **署名できない**: `git status` と `git -C "$PENELOPE_GRANT_CONFIG" status`、ビルド時の版、設定の `grant.json` が追跡済みか、CA のラベルと公開鍵、時計、Touch ID を確認します。変更は確認してからコミットし直し、再ビルドします。SSH 越しには署名しません。期限が来たら別の Mac を使います。両方使えなければ本人が自分の SSH で作業します。
 - **返せたか分からない**: 署名前に Mac の `~/.local/state/penelope-grant/` に「未確定」で記録し、証明書を検証して追記します。応答が確認できないときは同じ内容を一度だけ再送します。なお不明なら **渡ったものとして扱い、控えを消さず、再署名しません**。`list` は通信に失敗しても未確定を表示します。署名を途中で取り消した場合も控えが残り得ます。
 - **閉じられない**: その対象は開いたままと扱います。管理経路で隔離し、ホスト鍵・sudo・管理記録・失効一覧・logind・プロセスと接続を点検し、取り消しを再実行します。失効一覧を手で空にしないでください。
 - **Mac を失った／乗っ取りを疑う**: 健全な端末で `revoke --all` を行い、対象を隔離します。失効した CA の行は再配布でも解除しません。**再開は古い CA を設定から外し、新しい CA に交換してから**です。この道具に待ち時間だけで再信用する操作はありません。unit・timer・cron・コンテナ、コピーされた鍵や管理資格は失効だけでは戻りません。影響先の資格を更新し、必要ならノードを入れ直します。

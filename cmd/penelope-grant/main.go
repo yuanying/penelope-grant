@@ -34,9 +34,17 @@ func main() {
 	}
 }
 
+func checkoutRoot(exe string) string {
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(filepath.Dir(resolved))
+}
+
 func run(args []string) error {
 	flags := flag.NewFlagSet("penelope-grant", flag.ContinueOnError)
-	dir := flags.String("config", "", "設定リポジトリのルート（必須）")
+	dir := flags.String("config", "", "設定リポジトリのルート（省略時は PENELOPE_GRANT_CONFIG、いずれか必須）")
 	agent := flags.String("agent", "", "住人名（複数なら必須）")
 	label := flags.String("ca", "", "この Mac の CA ラベル（grant・kube のみ）")
 	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
@@ -47,13 +55,17 @@ func run(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	op, id := flags.Arg(0), flags.Arg(1)
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+	if *dir == "" {
+		*dir = os.Getenv("PENELOPE_GRANT_CONFIG")
 	}
-	root := filepath.Dir(filepath.Dir(exe))
-	built, code, settings := checkout.Build(root), checkout.Inspect(root), checkout.Inspect(*dir)
+	op, id := flags.Arg(0), flags.Arg(1)
+	var built, code checkout.Version
+	if exe, err := os.Executable(); err == nil {
+		if root := checkoutRoot(exe); root != "" {
+			built, code = checkout.Build(root), checkout.Inspect(root)
+		}
+	}
+	settings := checkout.Inspect(*dir)
 	fmt.Printf("コード %s\n設定 %s\n", built, settings)
 	if built != code {
 		fmt.Println("コードの checkout（ビルド時と相違）", code)
@@ -62,6 +74,7 @@ func run(args []string) error {
 	namedKube := op == "kube" || op == "revoke" && id == "--kube"
 	var k kubeArgs
 	if namedKube {
+		var err error
 		k, err = parseKube(flags.Args(), *agent)
 		if err != nil {
 			flags.Usage()
@@ -211,7 +224,7 @@ func revokeAll(selected config.Agent, agents []config.Agent, nodes func() error,
 	if !selected.SSH() {
 		for _, a := range agents {
 			if a.SSH() {
-				err = errors.Join(err, fmt.Errorf("ノードの ssh は閉じていない。同じ --config で続けて実行: penelope-grant --config $cfg --agent %s revoke --all", a.Name))
+				err = errors.Join(err, fmt.Errorf("ノードの ssh は閉じていない。同じ設定で続けて実行（--config を指定した場合は同じ指定を追加）: penelope-grant --agent %s revoke --all", a.Name))
 			}
 		}
 	}
