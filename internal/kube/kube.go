@@ -24,7 +24,7 @@ type Session struct {
 	Planes []config.Target
 	In     io.Reader
 	Out    io.Writer
-	CA     string
+	CA     config.CA
 	Check  func() error
 	Sign   func(cert.Spec) (string, error)
 	run    func(time.Duration, []string, []byte) ([]byte, int)
@@ -86,7 +86,7 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 	spec := cert.Spec{
 		ID:         "kube/" + p.Agent + "/" + id,
 		Principals: []string{"kube-issuer:" + s.Kube.Cluster},
-		CA:         s.CA, PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))),
+		CA:         s.CA.PublicKey, PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))),
 		From: now.Add(-5 * time.Minute), Before: now.Add(5 * time.Minute),
 		Command: fmt.Sprintf("issue %s %s %d %s", p.Agent, name, duration/time.Second, id),
 	}
@@ -105,11 +105,11 @@ func (s Session) Grant(name string, duration time.Duration, plane string) error 
 	if _, err := fmt.Fprintf(s.Out, "%s %s → %s / %s (%s)\n%s\n"+
 		"発行先 %s / %s、期間 %s（期限の目安 %s）\n"+
 		"届け先 %s %s/Secret %s キー %s%s\n"+
-		"署名: %s %s %s（%s から %s）\n許す場合だけ権限名 %s を入力: ",
+		"署名: CA %s  %s %s %s（%s から %s）\n許す場合だけ権限名 %s を入力: ",
 		id, p.Agent, s.Kube.Cluster, name, p.Context, p.Description,
 		target.Name, target.Address, duration, now.Add(duration).Format(time.RFC3339),
 		s.destination(target), a.Namespace, p.Secret, name, pod,
-		spec.Principals[0], spec.Command, ssh.FingerprintSHA256(pub), spec.From.Format(time.RFC3339), spec.Before.Format(time.RFC3339), name); err != nil {
+		s.CA.Label, spec.Principals[0], spec.Command, ssh.FingerprintSHA256(pub), spec.From.Format(time.RFC3339), spec.Before.Format(time.RFC3339), name); err != nil {
 		return err
 	}
 	answer, err := bufio.NewReader(s.In).ReadString('\n')

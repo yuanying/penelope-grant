@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -46,7 +44,14 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("penelope-grant", flag.ContinueOnError)
 	dir := flags.String("config", "", "設定リポジトリのルート（省略時は PENELOPE_GRANT_CONFIG、いずれか必須）")
 	agent := flags.String("agent", "", "住人名（複数なら必須）")
-	label := flags.String("ca", "", "この Mac の CA ラベル（grant・kube のみ）")
+	var label string
+	flags.Func("ca", "署名する CA の `ラベル`（grant・kube でこの端末の候補が複数なら必須）", func(value string) error {
+		if value == "" {
+			return errors.New("空のラベルは指定できません")
+		}
+		label = value
+		return nil
+	})
 	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | deploy-issuer 対象 | undeploy-issuer 対象 | kube 権限 --to 住人 [--for 1h] [--plane 対象] | revoke ID | revoke --kube 権限 --to 住人 | revoke --all [対象…]")
@@ -83,7 +88,7 @@ func run(args []string) error {
 		*agent = k.to
 	}
 	validOp := namedKube || nodeOp || op == "list" && flags.NArg() == 1 || (op == "grant" || op == "deny") && flags.NArg() == 2 && access.ValidID(id)
-	if *dir == "" || !validOp || op != "grant" && (*minutes != 0 || op != "kube" && *label != "") {
+	if *dir == "" || !validOp || op != "grant" && (*minutes != 0 || op != "kube" && label != "") {
 		flags.Usage()
 		return errors.New("引数を確認してください")
 	}
@@ -182,22 +187,10 @@ func run(args []string) error {
 	if err := s.Check(); err != nil {
 		return err
 	}
-	if len(cfg.CAs) == 1 && *label == "" {
-		*label = cfg.CAs[0].Label
-	}
-	i := slices.IndexFunc(cfg.CAs, func(c config.CA) bool { return c.Label == *label })
-	if i < 0 {
-		return errors.New("--ca でこの Mac のラベルを指定してください")
-	}
-	s.CA = cfg.CAs[i]
-	keyPath := filepath.Join(home, ".ssh", "id_ecdsa_sk_rk_"+s.CA.Label)
-	pub, err := os.ReadFile(keyPath + ".pub")
+	var keyPath string
+	s.CA, keyPath, err = selectCA(home, cfg.CAs, label)
 	if err != nil {
 		return err
-	}
-	key, _, options, rest, err := ssh.ParseAuthorizedKey(pub)
-	if err != nil || len(options) != 0 || len(rest) != 0 || !bytes.Equal(ssh.MarshalAuthorizedKey(key), []byte(s.CA.PublicKey+"\n")) {
-		return errors.New("この Mac の CA 公開鍵が設定と違います")
 	}
 	if strings.TrimSpace(os.Getenv("SSH_CONNECTION")) != "" {
 		return errors.New("この Mac に直接ログインした端末から署名してください")
@@ -213,10 +206,63 @@ func run(args []string) error {
 	s.In, s.Out = tty, tty
 	s.Sign = cert.Keygen{Key: keyPath, Provider: "/usr/lib/ssh-keychain.dylib"}.Sign
 	if op == "kube" {
-		ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA.PublicKey, s.Check, s.Sign
+		ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA, s.Check, s.Sign
 		return ks.Grant(k.permission, k.duration, k.plane)
 	}
 	return s.Grant(id, *minutes)
+}
+
+func selectCA(home string, cas []config.CA, label string) (config.CA, string, error) {
+	var selected config.CA
+	var keyPath string
+	var labels []string
+	for _, ca := range cas {
+		if label != "" && ca.Label != label {
+			continue
+		}
+		path, err := localCAKey(home, ca)
+		if label != "" {
+			return ca, path, err
+		}
+		if err == nil {
+			selected, keyPath = ca, path
+			labels = append(labels, ca.Label)
+		}
+	}
+	if label != "" {
+		return config.CA{}, "", errors.New("--ca のラベルが設定にありません")
+	}
+	switch len(labels) {
+	case 0:
+		return config.CA{}, "", errors.New("この端末に CA がありません。鍵の参照と公開鍵を確認してください")
+	case 1:
+		return selected, keyPath, nil
+	default:
+		return config.CA{}, "", fmt.Errorf("--ca でラベルを指定してください（候補: %s）", strings.Join(labels, ", "))
+	}
+}
+
+func localCAKey(home string, ca config.CA) (string, error) {
+	path := filepath.Join(home, ".ssh", "id_ecdsa_sk_rk_"+ca.Label)
+	ref, err := os.Stat(path)
+	if err != nil || !ref.Mode().IsRegular() {
+		return "", fmt.Errorf("CA %s の鍵の参照がありません", ca.Label)
+	}
+	pub, err := os.Stat(path + ".pub")
+	if err != nil || !pub.Mode().IsRegular() || os.SameFile(ref, pub) {
+		return "", fmt.Errorf("CA %s の公開鍵がありません", ca.Label)
+	}
+	data, err := os.ReadFile(path + ".pub")
+	if err != nil {
+		return "", err
+	}
+	// The config already validated the canonical type and base64. Allow a trailing comment only.
+	line := strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+	fields := strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' })
+	if strings.ContainsAny(line, "\r\n") || len(fields) < 2 || fields[0]+" "+fields[1] != ca.PublicKey {
+		return "", fmt.Errorf("CA %s の公開鍵が設定と違います", ca.Label)
+	}
+	return path, nil
 }
 
 func revokeAll(selected config.Agent, agents []config.Agent, nodes func() error, markers func([]config.Agent) error) error {

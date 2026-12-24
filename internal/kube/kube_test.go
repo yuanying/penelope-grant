@@ -55,7 +55,7 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.CA = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(ca.PublicKey())))
+			s.CA = config.CA{Label: "demo", PublicKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(ca.PublicKey())))}
 			var id string
 			s.Sign = func(p cert.Spec) (string, error) {
 				if mode == "plane denied" {
@@ -63,7 +63,7 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				}
 				if mode == "plane" {
 					view := fmt.Sprint(s.Out)
-					for _, word := range []string{"届け先 beta", "jade", "閉じていない", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Local().Format(time.RFC3339)} {
+					for _, word := range []string{"CA demo", "届け先 beta", "jade", "閉じていない", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Local().Format(time.RFC3339)} {
 						if !strings.Contains(view, word) {
 							t.Fatalf("missing %s before signing", word)
 						}

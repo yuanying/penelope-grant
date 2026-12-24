@@ -63,7 +63,7 @@ cd ~/src/penelope-grant
 
 | 場所 | 書く内容 |
 | --- | --- |
-| `cas[]` | `label` と `public_key`。Mac ごとに 1 行分の `sk-ecdsa-sha2-nistp256@openssh.com` 公開鍵。ラベルも鍵も重複不可 |
+| `cas[]` | `label` と `public_key`。Mac ごとに 1 行分の `sk-ecdsa-sha2-nistp256@openssh.com` 公開鍵。ラベルも鍵も重複不可。`label` は `~/.ssh/id_ecdsa_sk_rk_<label>` の末尾に合わせます |
 | `agents[]`（SSH を渡す住人） | `name` は住人名、`user` はノードの専用ユーザー。どちらも住人間で重複不可。root、標準の管理ユーザー、所有者のアカウントは不可。`kinds` は `["ssh"]` |
 | 申請先 | `destination` は `ログイン名@IP`。`kubectl` はコマンドを単語ごとに並べた配列。シェルの展開は不可。`namespace` と `pod` も指定 |
 | SSH を渡す住人の `targets[]` | `name`、本人のログイン名 `admin`、IP の `address`、数値の `port`、照合済みの `host_keys`（公開鍵を注釈なしで 1 本ずつ）。同じ住人の中で対象名と IP は重複不可 |
@@ -181,11 +181,13 @@ sudo -n "$program" show
 
 ## ふだんの使い方
 
-共通オプションは命令の**前**に置きます。住人が複数なら `--agent`（`--to` や印の ID で住人が決まる場合は不要）、CA が複数なら署名時に `--ca` が必要です。
+共通オプションは命令の**前**に置きます。住人が複数なら `--agent`（`--to` や印の ID で住人が決まる場合は不要）を指定します。
+
+`grant` と `kube` は、設定の `cas` のうち、この Mac に鍵の参照があり、隣の `.pub` が設定の公開鍵と一致する CA を探します。候補が 1 本なら自動で使います。複数なら表示された候補から `--ca ラベル` で選びます。指定した CA が使えなくても、別の CA には切り替えません。
 
 ```sh
 penelope-grant --agent iris list
-penelope-grant --agent iris --ca demo --minutes 30 grant req-7
+penelope-grant --agent iris --minutes 30 grant req-7
 # 別の申請を断る場合
 penelope-grant --agent iris deny req-8
 ```
@@ -222,16 +224,16 @@ iris の説明（未確認）
 発行の口を配り、届け先には空の Secret を用意して、該当キーを使う側だけにマウントします。管理用 SSH から設定の `kubectl` で Secret の GET・PATCH が必要です。`pod` を書く場合は Pod の annotation 更新も必要です。端末・sudo・API の記録に入出力や本文を残さないでください。申請や Mac の控えは使いません。
 
 ```sh
-penelope-grant --ca demo kube repair --to iris --for 1h
+penelope-grant kube repair --to iris --for 1h
 penelope-grant --agent iris list
 # 次のどちらか。ID は list に出たものを使う
 penelope-grant revoke mac-20260101-abcd
 penelope-grant revoke --kube repair --to iris
 ```
 
-**同じ権限を二人に同時に渡さないでください。** もう一人に同じ権限の印があると、期限切れでも署名前に住人と期限を示しますが、自動では断りません。交代時は先に閉じ、確認事項を済ませてから、例えば `penelope-grant --ca demo kube repair --to jade --plane alpha` で渡します。
+**同じ権限を二人に同時に渡さないでください。** もう一人に同じ権限の印があると、期限切れでも署名前に住人と期限を示しますが、自動では断りません。交代時は先に閉じ、確認事項を済ませてから、例えば `penelope-grant kube repair --to jade --plane alpha` で渡します。
 
-1. `--for` は既定 1 時間、`10m`〜`8h`（秒単位）。同じ住人・権限の印がなく、届け先に server-side dry run が通ることを先に確かめます。版、住人、権限と説明、期限、発行先、届け先を確認し、許す場合だけ権限名を入力して Touch ID に応じます。使い捨て鍵の証明書は前後 5 分、発行の命令だけを許します。
+1. `--for` は既定 1 時間、`10m`〜`8h`（秒単位）。同じ住人・権限の印がなく、届け先に server-side dry run が通ることを先に確かめます。版、CA、住人、権限と説明、期限、発行先、届け先を確認し、許す場合だけ権限名を入力して Touch ID に応じます。使い捨て鍵の証明書は前後 5 分、発行の命令だけを許します。
 2. 発行は `control_plane` の先頭だけです。別の台は命令の末尾に `--plane 対象名` を付けて選びます。25 秒で接続を切り、別の台にも再発行しません。token は SSH の標準入力から Secret の該当キーだけに書きます。`pod` がなければ通知せず、反映まで最長 90 秒待ちます。通知失敗時も約 90 秒待ちます。「渡した」は印の ID が一致したという意味です。住人に context と期限を伝えます。
 3. `list` は SSH を渡す住人ならその申請を先に表示し、どの住人を選んでも全員の印と期限を示します。kubectl 専用なら申請は取り寄せません。発行役が未配布などで印を確認できないときは、申請の結果は残し、窓の状態が分からないと示して非ゼロで終了します。期限切れでも印は残るので必ず閉じます。発行・書き込みが失敗や結果不明なら自動で閉鎖を試みます（既存の印で断られた場合は消しません）。中断や最後の確認失敗は渡ったものと扱い、再発行せず `list` と `revoke` で確認します。「渡している間に閉じられた」なら別の印がないかも見ます。
 4. **閉鎖には CA もクリーンな checkout も不要です。** 発行役が印を消し、30 秒後にも無いと確かめたら「閉じた」と時刻が出ます。届け先が落ちていても閉じられます。掃除が残ったキーは次回上書きされます。最後に `after_close` の指示を確認します。既に開いた watch は続くことがあります。
@@ -277,6 +279,7 @@ OS の入れ直しで失効一覧も失ったら、古い証明書が復活し�
 ## 困ったとき
 
 - **通知が来ない**: 新しい許可は出さず、`notify-test`、管理用 SSH での `systemctl is-active penelope-grant-notify-operator.service`、sshd の認証成功記録、DNS・HTTPS・チャンネルを確認します。URL は表示せず、不明なら交換します。通知が無いことは未接続の証拠にはなりません。
+- **この端末に CA がありません**: 設定が 1 本でも、`~/.ssh/id_ecdsa_sk_rk_<label>` とその `.pub` が両方必要です。`.pub` が読めること、公開鍵が 1 行だけで最初の 2 欄が `cas` の `public_key` と一致することを確認します。
 - **署名できない**: `git status` と `git -C "$PENELOPE_GRANT_CONFIG" status`、ビルド時の版、設定の `grant.json` が追跡済みか、CA のラベルと公開鍵、時計、Touch ID を確認します。変更は確認してからコミットし直し、再ビルドします。SSH 越しには署名しません。期限が来たら別の Mac を使います。両方使えなければ本人が自分の SSH で作業します。
 - **返せたか分からない**: 署名前に Mac の `~/.local/state/penelope-grant/` に「未確定」で記録し、証明書を検証して追記します。応答が確認できないときは同じ内容を一度だけ再送します。なお不明なら **渡ったものとして扱い、控えを消さず、再署名しません**。`list` は通信に失敗しても未確定を表示します。署名を途中で取り消した場合も控えが残り得ます。
 - **閉じられない**: その対象は開いたままと扱います。管理経路で隔離し、ホスト鍵・sudo・管理記録・失効一覧・logind・プロセスと接続を点検し、取り消しを再実行します。失効一覧を手で空にしないでください。
