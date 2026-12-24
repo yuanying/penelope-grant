@@ -1,10 +1,54 @@
 package main
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestListReadsConfigFromEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PENELOPE_GRANT_CONFIG", dir)
+	err := run([]string{"list"})
+	var e *os.PathError
+	if !errors.As(err, &e) || e.Path != filepath.Join(dir, "grant.json") {
+		t.Fatalf("expected to read grant.json under %s, got %v", dir, err)
+	}
+}
+
+func TestConfigFlagOverridesEnvironment(t *testing.T) {
+	t.Setenv("PENELOPE_GRANT_CONFIG", t.TempDir())
+	dir := t.TempDir()
+	err := run([]string{"--config", dir, "list"})
+	var e *os.PathError
+	if !errors.As(err, &e) || e.Path != filepath.Join(dir, "grant.json") {
+		t.Fatalf("expected to read grant.json under %s, got %v", dir, err)
+	}
+}
+
+func TestExecutableLinkUsesTargetCheckout(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(root, "bin", "penelope-grant")
+	if err := os.WriteFile(exe, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "penelope-grant")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutRoot(link); got != root {
+		t.Fatalf("checkout = %q, want %q", got, root)
+	}
+}
 
 func TestKubeArgsSelectResidentAndDuration(t *testing.T) {
 	for _, tc := range []struct {
