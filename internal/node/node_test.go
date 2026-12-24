@@ -31,8 +31,29 @@ func fixture(t *testing.T) (Session, receipt.Record) {
 	return Session{Agent: a, CAs: c.CAs, Store: receipt.Store(t.TempDir() + "/records"), Out: new(bytes.Buffer)}, rec
 }
 
+func TestRevokeCAClosesOnlyReceiptsSignedByRevokedCA(t *testing.T) {
+	for _, tc := range []struct{ label, want string }{{"demo", "closed"}, {"other", "uncertain"}} {
+		t.Run(tc.label, func(t *testing.T) {
+			s, r := fixture(t)
+			s.CAs = append(s.CAs, config.CA{Label: "other", PublicKey: "another-key"})
+			if err := s.Store.Save(r, true); err != nil {
+				t.Fatal(err)
+			}
+			s.remote = func(config.Target, request) error { return nil }
+			if err := s.RevokeCA([]config.Agent{s.Agent}, tc.label, func([]config.Agent) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := s.Store.Read(r.Agent, r.ID)
+			if err != nil || saved.State != tc.want {
+				t.Fatalf("state = %q, want %q, err = %v", saved.State, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestRevokeCAContinuesThroughAllResidentsAndIssuersBeforeMarkers(t *testing.T) {
 	s, r := fixture(t)
+	r.Spec.CA = "selected"
 	if err := s.Store.Save(r, true); err != nil {
 		t.Fatal(err)
 	}

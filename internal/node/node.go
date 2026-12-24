@@ -145,6 +145,8 @@ func (s Session) RevokeCA(agents []config.Agent, label string, markers func([]co
 			names = append(names, t.Name)
 		}
 		records, err := s.Store.Open(a.Name)
+		// Other CAs' certificates can still open a new session after the disconnect.
+		records = slices.DeleteFunc(records, func(r receipt.Record) bool { return r.Spec.CA != req.Key })
 		_, printErr := fmt.Fprintf(s.Out, "住人 %s\n", a.Name)
 		result = errors.Join(result, err, printErr, s.targets(req, names, records))
 	}
