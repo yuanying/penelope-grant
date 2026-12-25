@@ -6,6 +6,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -72,14 +73,20 @@ type SSHRequest struct {
 }
 
 type Response struct {
-	Version  int       `json:"version"`
-	ID       string    `json:"id"`
-	Kind     string    `json:"kind"`
-	Decision string    `json:"decision"`
-	Reason   string    `json:"reason,omitempty"`
-	Before   time.Time `json:"valid_before,omitzero"`
-	Rules    []string  `json:"rules,omitempty"`
-	SSH      *SSHGrant `json:"ssh,omitempty"`
+	Version  int        `json:"version"`
+	ID       string     `json:"id"`
+	Kind     string     `json:"kind"`
+	Decision string     `json:"decision"`
+	Reason   string     `json:"reason,omitempty"`
+	Before   time.Time  `json:"valid_before,omitzero"`
+	Rules    []string   `json:"rules,omitempty"`
+	SSH      *SSHGrant  `json:"ssh,omitempty"`
+	Kube     *KubeGrant `json:"kube,omitempty"`
+}
+
+type KubeGrant struct {
+	Permission string `json:"permission"`
+	Context    string `json:"context"`
 }
 
 type SSHGrant struct {
@@ -192,7 +199,7 @@ func Confirmed(data []byte, r Request, want Response) bool {
 	if json.Unmarshal(data, &got, json.RejectUnknownMembers(true)) != nil {
 		return false
 	}
-	if len(got.Response) > 0 && string(got.Response) != "null" {
+	if r.Kind == "kube" || len(got.Response) > 0 && string(got.Response) != "null" {
 		var reply Response
 		if json.Unmarshal(got.Response, &reply, json.RejectUnknownMembers(true)) != nil || !reflect.DeepEqual(reply, want) {
 			return false
@@ -203,7 +210,15 @@ func Confirmed(data []byte, r Request, want Response) bool {
 	return reflect.DeepEqual(got, r)
 }
 
-func (r Request) PlanText() string {
+func (r Request) Explanation() string {
+	review := "未"
+	if r.Review == "done" {
+		review = "済み"
+	}
+	return fmt.Sprintf("\n%s の説明（未確認）\n  理由 %q\n  計画 %q  レビュー %s（自己申告）\n", r.Agent, r.Reason, r.planText(), review)
+}
+
+func (r Request) planText() string {
 	if bytes.Equal(r.Plan, []byte("null")) {
 		return "なし"
 	}
