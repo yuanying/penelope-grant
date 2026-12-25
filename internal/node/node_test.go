@@ -181,6 +181,20 @@ func TestMissingReceiptUsesHistoricalShowButNeverItsDestination(t *testing.T) {
 	}
 }
 
+func TestRevokeKubeRequestDoesNotSuggestRevokingAllCAs(t *testing.T) {
+	s, _ := fixture(t)
+	s.Call = func(string, string, []byte) ([]byte, error) {
+		return []byte(`{"version":1,"id":"req-8","agent":"iris","status":"pending","kind":"kube",
+			"created_at":"2026-12-23T06:00:00Z","expires_at":"2026-12-24T06:00:00Z",
+			"duration_minutes":60,"reason":"repair","plan":null,"review":"none","kube":{"permission":"repair"}}`), nil
+	}
+	s.remote = func(config.Target, request) error { t.Fatal("attempted SSH revocation"); return nil }
+	err := s.Run([]string{"revoke", "req-8"})
+	if err == nil || strings.Contains(err.Error(), "--all") || !strings.Contains(err.Error(), "印") || !strings.Contains(err.Error(), "復旧後") {
+		t.Fatal(err)
+	}
+}
+
 func TestKubeOnlyEmergencyStopRevokesSharedIssuerCAOnEveryPlane(t *testing.T) {
 	s, _ := fixture(t)
 	s.Agent = config.Agent{Name: "jade"}

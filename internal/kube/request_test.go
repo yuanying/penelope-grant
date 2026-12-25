@@ -65,6 +65,16 @@ func TestKubeCannotReuseSSHReceiptID(t *testing.T) {
 	}
 }
 
+func TestKubeConfirmationComparesRequestedAndShortenedDuration(t *testing.T) {
+	s := example()
+	s.run = func(time.Duration, []string, []byte) ([]byte, int) { return []byte("[]"), 0 }
+	s.In = strings.NewReader("\n")
+	_, _ = s.GrantRequest(pendingRepair(), 30*time.Minute)
+	if !strings.Contains(fmt.Sprint(s.Out), "申請 180 分 → 許可 30 分") {
+		t.Fatal(s.Out)
+	}
+}
+
 func TestKubeAnswersOnlyAfterVerifiedDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name                    string

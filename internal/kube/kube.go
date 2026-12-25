@@ -134,7 +134,7 @@ func (s Session) grant(name string, duration time.Duration, plane, id string, r 
 		return reply, err
 	}
 	if r != nil {
-		if _, err := fmt.Fprintf(s.Out, "\n申請 ID %s%s", r.ID, r.Explanation()); err != nil {
+		if _, err := fmt.Fprintf(s.Out, "\n申請 ID %s\n%s", r.ID, r.Explanation(int(duration/time.Minute))); err != nil {
 			return reply, err
 		}
 	}

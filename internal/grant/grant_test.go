@@ -155,6 +155,16 @@ func TestConfirmOnlyMatchingDeliveryAndNeverResign(t *testing.T) {
 	}
 }
 
+func TestSSHConfirmationComparesRequestedAndShortenedDuration(t *testing.T) {
+	s, r, out := session(t)
+	s.Call = func(string, string, []byte) ([]byte, error) { return json.Marshal(r) }
+	s.In = strings.NewReader("\n")
+	_ = s.Grant(r.ID, 30)
+	if !strings.Contains(out.String(), "申請 120 分 → 許可 30 分") {
+		t.Fatal(out)
+	}
+}
+
 func TestConfirmShowsOtherResidentAndUnknownMarkersWithoutBlocking(t *testing.T) {
 	s, r, out := session(t)
 	s.Agent.Targets[0].Source = config.Sources{"192.0.2.9/32", "192.0.2.3/32"}

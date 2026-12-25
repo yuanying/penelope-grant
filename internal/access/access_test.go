@@ -33,6 +33,34 @@ func TestPendingBindsRequestToLookupAndClock(t *testing.T) {
 	}
 }
 
+func TestDirectKubeIDsRemainReadableButCannotBeAnswered(t *testing.T) {
+	data, err := os.ReadFile("testdata/request.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := config.Agent{Name: "iris", Kinds: []string{"ssh"}}
+	for _, id := range []string{"mac-123", "file-123"} {
+		row := []byte(strings.Replace(string(data), "req-7", id, 1))
+		r, err := access.Show(row, a, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := access.Pending(row, a, id, r.Created); err == nil {
+			t.Errorf("accepted %s", id)
+		}
+	}
+}
+
+func TestListAcceptsNextLineAsNonblankLikeBackend(t *testing.T) {
+	a := config.Agent{Name: "iris", Kinds: []string{"ssh"}}
+	body := []byte(`{"version":1,"requests":[{"version":1,"id":"req-8","kind":"kube","agent":"iris","status":"pending",
+		"created_at":"2026-12-23T06:00:00Z","expires_at":"2026-12-24T06:00:00Z",
+		"duration_minutes":60,"reason":"\u0085","plan":null,"review":"none","kube":{"permission":"repair"}}]}`)
+	if rows, err := access.List(body, a); err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+}
+
 func TestKubeRequiresOnlyOnePermissionAndNoSSHFields(t *testing.T) {
 	const request = `{"version":1,"id":"req-8","kind":"kube","agent":"iris","status":"pending",
 		"created_at":"2026-12-23T06:00:00Z","expires_at":"2026-12-24T06:00:00Z",

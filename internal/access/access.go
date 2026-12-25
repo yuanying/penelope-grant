@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yuanying/penelope-grant/internal/config"
@@ -110,11 +111,19 @@ var (
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
+func DirectKubeID(id string) bool {
+	return strings.HasPrefix(id, "mac-") || strings.HasPrefix(id, "file-")
+}
+
+func jsTrimSpace(r rune) bool {
+	return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r)
+}
+
 func (r Request) validate(a config.Agent) error {
 	if r.Version != 1 || !a.SSH() || r.Kind == "" || r.Agent != a.Name || !ValidID(r.ID) ||
 		!slices.Contains([]string{"pending", "denied", "granted", "withdrawn", "expired"}, r.Status) ||
 		r.Created.IsZero() || r.Expires.Sub(r.Created) != 24*time.Hour || r.Minutes < 10 || r.Minutes > 480 ||
-		strings.TrimSpace(r.Reason) == "" || strings.ContainsRune(r.Reason, 0) || utf8.RuneCountInString(r.Reason) > 2000 || r.Review != "done" && r.Review != "none" {
+		strings.TrimFunc(r.Reason, jsTrimSpace) == "" || strings.ContainsRune(r.Reason, 0) || utf8.RuneCountInString(r.Reason) > 2000 || r.Review != "done" && r.Review != "none" {
 		return errInvalid
 	}
 	if string(r.Plan) != "null" {
@@ -161,6 +170,9 @@ func Show(data []byte, a config.Agent, id string) (Request, error) {
 }
 
 func Pending(data []byte, a config.Agent, id string, now time.Time) (Request, error) {
+	if DirectKubeID(id) {
+		return Request{}, errors.New("申請なしで渡す kube 用の ID です")
+	}
 	r, err := Show(data, a, id)
 	if err != nil {
 		return r, err
@@ -210,12 +222,13 @@ func Confirmed(data []byte, r Request, want Response) bool {
 	return reflect.DeepEqual(got, r)
 }
 
-func (r Request) Explanation() string {
+func (r Request) Explanation(grantedMinutes int) string {
 	review := "未"
 	if r.Review == "done" {
 		review = "済み"
 	}
-	return fmt.Sprintf("\n%s の説明（未確認）\n  理由 %q\n  計画 %q  レビュー %s（自己申告）\n", r.Agent, r.Reason, r.planText(), review)
+	return fmt.Sprintf("  申請 %d 分 → 許可 %d 分\n\n%s の説明（未確認）\n  理由 %q\n  計画 %q  レビュー %s（自己申告）\n",
+		r.Minutes, grantedMinutes, r.Agent, r.Reason, r.planText(), review)
 }
 
 func (r Request) planText() string {

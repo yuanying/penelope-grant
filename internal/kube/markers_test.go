@@ -67,6 +67,26 @@ func TestRevokeRequestIDLeavesLocalSSHReceiptToNodeEvenOffline(t *testing.T) {
 	}
 }
 
+func TestUnverifiedMarkersAllowSSHLookupOnlyForRequestIDs(t *testing.T) {
+	for _, reply := range []struct {
+		body string
+		code int
+	}{{"", 255}, {`[{}]`, 0}} {
+		s := example()
+		s.Store = receipt.Store(t.TempDir() + "/receipts")
+		s.run = func(time.Duration, []string, []byte) ([]byte, int) { return []byte(reply.body), reply.code }
+		for _, id := range []string{"mac-123", "file-123"} {
+			if _, err := s.RevokeID(id, []config.Agent{s.Agent}, "iris"); err == nil {
+				t.Fatal("direct grant fell through to SSH", id)
+			}
+		}
+		handled, err := s.RevokeID("req-7", []config.Agent{s.Agent}, "iris")
+		if handled || err != nil || !strings.Contains(fmt.Sprint(s.Out), "kube の印を確認できません") {
+			t.Fatal(handled, err, s.Out)
+		}
+	}
+}
+
 func TestRevokeRequestIDClosesOnlyMatchingResidentMarker(t *testing.T) {
 	for _, selected := range []string{"", "iris", "jade"} {
 		s := example()

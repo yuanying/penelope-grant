@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/yuanying/penelope-grant/internal/access"
@@ -75,7 +74,7 @@ func (s Session) hasReceipt(agent, id string) (bool, error) {
 
 // RevokeID returns false, nil only when the caller should try SSH.
 func (s Session) RevokeID(id string, agents []config.Agent, selected string) (bool, error) {
-	direct := strings.HasPrefix(id, "mac-") || strings.HasPrefix(id, "file-")
+	direct := access.DirectKubeID(id)
 	for _, a := range agents {
 		if selected != "" && a.Name != selected {
 			continue
@@ -86,7 +85,11 @@ func (s Session) RevokeID(id string, agents []config.Agent, selected string) (bo
 	}
 	marks, err := s.show()
 	if err != nil {
-		return false, err
+		if direct {
+			return false, err
+		}
+		_, _ = fmt.Fprintf(s.Out, "kube の印を確認できません（%v）。SSH の申請を確認します。\n", err)
+		return false, nil
 	}
 	var found mark
 	for _, m := range marks {

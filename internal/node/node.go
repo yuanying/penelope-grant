@@ -63,6 +63,8 @@ func ValidArgs(args []string) bool {
 	return false
 }
 
+var errKubeRequest = errors.New("kube の申請です。印が無ければ閉じています。発行役に届かない場合は復旧後に revoke ID で閉じてください")
+
 func (s Session) Run(args []string) error {
 	if !ValidArgs(args) {
 		return errors.New("引数を確認してください")
@@ -111,6 +113,9 @@ func (s Session) Run(args []string) error {
 		} else {
 			var err error
 			names, records, err = s.lookup(args[1], &req)
+			if errors.Is(err, errKubeRequest) {
+				return err
+			}
 			if err == nil {
 				err = config.CheckRequestKey(s.CAs, req.Key)
 			}
@@ -265,7 +270,7 @@ func (s Session) lookup(id string, req *request) ([]string, []receipt.Record, er
 			return nil, nil, err
 		}
 		if shown.Kind != "ssh" {
-			return nil, nil, errors.New("SSH の申請ではありません。kube の印を確認してください")
+			return nil, nil, errKubeRequest
 		}
 		req.Key = shown.SSH.PublicKey
 		req.Since = shown.Created.Unix()

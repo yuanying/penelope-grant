@@ -228,8 +228,8 @@ func (s Session) confirm(r access.Request, p cert.Spec, targets []config.Target,
 	for i, t := range targets {
 		fmt.Fprintf(&view, "  対象 %s (%s:%d)\n  警告 %s\n  決まり %q\n", p.Principals[i], t.Address, t.Port, t.Warning, t.Rules)
 	}
-	fmt.Fprintf(&view, "  期間 %s から %s まで（%d 分、開始は 5 分前）\n  鍵 %s\n  送り元 %s\n", p.From.Local().Format(time.RFC3339), p.Before.Local().Format(time.RFC3339), minutes, ssh.FingerprintSHA256(key), p.Source)
-	view.WriteString(r.Explanation())
+	fmt.Fprintf(&view, "  期間 %s から %s まで（開始は 5 分前）\n  鍵 %s\n  送り元 %s\n", p.From.Local().Format(time.RFC3339), p.Before.Local().Format(time.RFC3339), ssh.FingerprintSHA256(key), p.Source)
+	view.WriteString(r.Explanation(minutes))
 	if err := s.Store.ShowOpen(&view, s.Agent.Name); err != nil {
 		return err
 	}
