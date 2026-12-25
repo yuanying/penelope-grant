@@ -59,6 +59,19 @@ func TestExpiredMarkerWarnsWithoutClaimingActiveAccess(t *testing.T) {
 	}
 }
 
+func signIssue(t *testing.T, ca ssh.Signer, p cert.Spec) (string, error) {
+	t.Helper()
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(p.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := ssh.Certificate{Key: pub, CertType: ssh.UserCert, KeyId: p.ID, ValidPrincipals: p.Principals, ValidAfter: uint64(p.From.Unix()), ValidBefore: uint64(p.Before.Unix()), Permissions: ssh.Permissions{CriticalOptions: map[string]string{"force-command": p.Command}}}
+	if err := c.SignCert(rand.Reader, ca); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(&c))), nil
+}
+
 func TestIssueOnceAndContainToken(t *testing.T) {
 	for mode, want := range map[string]string{
 		"ok":                     "show probe issue write notify show",
@@ -118,18 +131,10 @@ func TestIssueOnceAndContainToken(t *testing.T) {
 				if !strings.HasPrefix(id, "file-") || p.Command != "issue iris repair 3600 "+id || p.Principals[0] != "kube-issuer:demo" || p.Before.Sub(p.From) != 10*time.Minute {
 					t.Fatal("wrong signing scope")
 				}
-				pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(p.PublicKey))
-				if err != nil {
-					t.Fatal(err)
-				}
 				if mode == "changed command" {
 					p.Command += "0"
 				}
-				c := ssh.Certificate{Key: pub, CertType: ssh.UserCert, KeyId: p.ID, ValidPrincipals: p.Principals, ValidAfter: uint64(p.From.Unix()), ValidBefore: uint64(p.Before.Unix()), Permissions: ssh.Permissions{CriticalOptions: map[string]string{"force-command": p.Command}}}
-				if err := c.SignCert(rand.Reader, ca); err != nil {
-					t.Fatal(err)
-				}
-				return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(&c))), nil
+				return signIssue(t, ca, p)
 			}
 			const secret = "fake.payload.signature"
 			encoded := base64.StdEncoding.EncodeToString([]byte(secret))

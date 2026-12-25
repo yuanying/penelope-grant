@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -60,29 +61,55 @@ func (s Session) List() error {
 	return nil
 }
 
-// ByID resolves the resident as well as the permission. Never derive a
-// destination or a command argument directly from the issuer's response.
-func (s Session) ByID(id string, agents []config.Agent, selected string) error {
+func (s Session) hasReceipt(agent, id string) (bool, error) {
+	if s.Store == "" {
+		return false, nil
+	}
+	_, err := s.Store.Read(agent, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// RevokeID returns false, nil only when the caller should try SSH.
+func (s Session) RevokeID(id string, agents []config.Agent, selected string) (bool, error) {
+	direct := access.DirectKubeID(id)
+	for _, a := range agents {
+		if selected != "" && a.Name != selected {
+			continue
+		}
+		if exists, err := s.hasReceipt(a.Name, id); err != nil || exists {
+			return false, err
+		}
+	}
 	marks, err := s.show()
 	if err != nil {
-		return err
+		if direct {
+			return false, err
+		}
+		_, _ = fmt.Fprintf(s.Out, "kube の印を確認できません（%v）。SSH の申請を確認します。\n", err)
+		return false, nil
 	}
 	var found mark
 	for _, m := range marks {
 		if m.ID == id {
 			if found.ID != "" {
-				return errors.New("印の ID が重複しています")
+				return false, errors.New("印の ID が重複しています")
 			}
 			found = m
 		}
 	}
+	if found.ID == "" && !direct {
+		return false, nil
+	}
 	for _, a := range agents {
 		if a.Name == found.Agent && (selected == "" || selected == a.Name) {
 			s.Agent = a
-			return s.Revoke(found.Permission)
+			return true, s.Revoke(found.Permission)
 		}
 	}
-	return errors.New("指定の印と住人を確認できません。list で確認してください")
+	return false, errors.New("指定の印と住人を確認できません。list で確認してください")
 }
 
 func (s Session) Revoke(name string) error {

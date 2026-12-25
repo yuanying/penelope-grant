@@ -27,6 +27,7 @@ type Session struct {
 	Store       receipt.Store
 	In          io.Reader
 	Out         io.Writer
+	GrantKube   func(access.Request, time.Duration) (access.Response, error)
 	ShowMarkers func(io.Writer) error
 	Call        func(op, id string, input []byte) ([]byte, error)
 	Check       func() error
@@ -53,11 +54,24 @@ func (s Session) List() error {
 		return err
 	}
 	for _, r := range requests {
-		if _, err := fmt.Fprintf(s.Out, "%s %s %s %q %d 分 申請期限 %s 理由（未確認）%q\n", r.ID, r.Status, r.Kind, r.SSH.Targets, r.Minutes, r.Expires.Local().Format(time.RFC3339), r.Reason); err != nil {
+		if r.Kind != "ssh" && r.Kind != "kube" {
+			if _, err := fmt.Fprintf(s.Out, "%s: この版では読めない種類です。penelope-grant を更新してください\n", r.ID); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Fprintf(s.Out, "%s %s %s %d 分 申請期限 %s 理由（未確認）%q\n", r.ID, r.Status, subject(r), r.Minutes, r.Expires.Local().Format(time.RFC3339), r.Reason); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func subject(r access.Request) string {
+	if r.Kind == "kube" {
+		return "kube " + r.Kube.Permission
+	}
+	return fmt.Sprintf("ssh %q", r.SSH.Targets)
 }
 
 func (s Session) pending(id string) (access.Request, error) {
@@ -81,7 +95,7 @@ func (s Session) Deny(id string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(s.Out, "%s/%s %q 理由（未確認）%q\n断る理由（住人に渡ります）: ", s.Agent.Name, id, r.SSH.Targets, r.Reason); err != nil {
+	if _, err := fmt.Fprintf(s.Out, "%s/%s %s 理由（未確認）%q\n断る理由（住人に渡ります）: ", s.Agent.Name, id, subject(r), r.Reason); err != nil {
 		return err
 	}
 	reason, err := s.answer()
@@ -122,14 +136,27 @@ func (s Session) Grant(id string, minutes int) error {
 	if err != nil {
 		return err
 	}
-	if err := config.CheckRequestKey(s.CAs, r.SSH.PublicKey); err != nil {
-		return err
-	}
 	if minutes == 0 {
-		minutes = min(120, r.Minutes)
+		minutes = r.Minutes
+		if r.Kind == "ssh" {
+			minutes = min(120, minutes)
+		}
 	}
 	if minutes < 10 || minutes > r.Minutes {
 		return errors.New("時間は 10 分以上、申請した長さ以下にしてください")
+	}
+	if r.Kind == "kube" {
+		reply, err := s.GrantKube(r, time.Duration(minutes)*time.Minute)
+		if err != nil {
+			return err
+		}
+		if err := s.respond(r, reply); err != nil {
+			return fmt.Errorf("渡したが応答を確認できません。再発行せず penelope-grant --agent %s revoke %s で閉じてください: %w", r.Agent, r.ID, err)
+		}
+		return nil
+	}
+	if err := config.CheckRequestKey(s.CAs, r.SSH.PublicKey); err != nil {
+		return err
 	}
 	targets, err := resolve(s.Agent, r.SSH.Targets)
 	if err != nil {
@@ -201,12 +228,8 @@ func (s Session) confirm(r access.Request, p cert.Spec, targets []config.Target,
 	for i, t := range targets {
 		fmt.Fprintf(&view, "  対象 %s (%s:%d)\n  警告 %s\n  決まり %q\n", p.Principals[i], t.Address, t.Port, t.Warning, t.Rules)
 	}
-	fmt.Fprintf(&view, "  期間 %s から %s まで（%d 分、開始は 5 分前）\n  鍵 %s\n  送り元 %s\n", p.From.Local().Format(time.RFC3339), p.Before.Local().Format(time.RFC3339), minutes, ssh.FingerprintSHA256(key), p.Source)
-	review := "未"
-	if r.Review == "done" {
-		review = "済み"
-	}
-	fmt.Fprintf(&view, "\n%s の説明（未確認）\n  理由 %q\n  計画 %q  レビュー %s（自己申告）\n", s.Agent.Name, r.Reason, r.PlanText(), review)
+	fmt.Fprintf(&view, "  期間 %s から %s まで（開始は 5 分前）\n  鍵 %s\n  送り元 %s\n", p.From.Local().Format(time.RFC3339), p.Before.Local().Format(time.RFC3339), ssh.FingerprintSHA256(key), p.Source)
+	view.WriteString(r.Explanation(minutes))
 	if err := s.Store.ShowOpen(&view, s.Agent.Name); err != nil {
 		return err
 	}

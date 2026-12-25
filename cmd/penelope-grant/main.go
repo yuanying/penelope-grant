@@ -56,7 +56,7 @@ func run(args []string) error {
 		label = value
 		return nil
 	})
-	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請と 120 の小さい方）")
+	minutes := flags.Int("minutes", 0, "許す分数（省略時は申請の長さ。SSH の既定は最長 120 分）")
 	flags.Usage = func() {
 		fmt.Fprintln(os.Stderr, "penelope-grant [オプション] list | grant ID | deny ID | deploy 対象 [--rotate-webhook] | notify-test 対象 | undeploy 対象 | deploy-issuer 対象 | undeploy-issuer 対象 | kube 権限 --to 住人 [--for 1h] [--plane 対象] | revoke ID | revoke --kube 権限 --to 住人 | revoke --all [対象…] | revoke --ca ラベル")
 		flags.PrintDefaults()
@@ -129,11 +129,17 @@ func run(args []string) error {
 		fmt.Printf("CA %s %s %s\n", ca.Label, fp, expiry)
 	}
 	ks := kube.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Out: os.Stdout}
-	if op == "revoke" && (strings.HasPrefix(id, "mac-") || strings.HasPrefix(id, "file-")) && cfg.Kube != nil {
-		return ks.ByID(id, cfg.Agents, *agent)
-	}
 	home, homeErr := os.UserHomeDir()
 	store := receipt.Store(filepath.Join(home, ".local", "state", "penelope-grant"))
+	if nodeOp && op == "revoke" && id != "--all" && cfg.Kube != nil {
+		if homeErr != nil {
+			return homeErr
+		}
+		ks.Store = store
+		if handled, err := ks.RevokeID(id, cfg.Agents, *agent); err != nil || handled {
+			return err
+		}
+	}
 	if oneCA {
 		if homeErr != nil {
 			return homeErr
@@ -232,11 +238,12 @@ func run(args []string) error {
 	} else {
 		s.Sign = cert.Keygen{Key: keyPath, Provider: "/usr/lib/ssh-keychain.dylib"}.Sign
 	}
+	ks.Unlock = s.Unlock
+	ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA, s.Check, s.Sign
 	if op == "kube" {
-		ks.Unlock = s.Unlock
-		ks.In, ks.Out, ks.CA, ks.Check, ks.Sign = tty, tty, s.CA, s.Check, s.Sign
 		return ks.Grant(k.permission, k.duration, k.plane)
 	}
+	s.GrantKube = ks.GrantRequest
 	s.ShowMarkers = func(w io.Writer) error { ks.Out = w; return ks.List() }
 	return s.Grant(id, *minutes)
 }

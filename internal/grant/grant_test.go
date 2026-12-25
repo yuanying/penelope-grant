@@ -155,6 +155,16 @@ func TestConfirmOnlyMatchingDeliveryAndNeverResign(t *testing.T) {
 	}
 }
 
+func TestSSHConfirmationComparesRequestedAndShortenedDuration(t *testing.T) {
+	s, r, out := session(t)
+	s.Call = func(string, string, []byte) ([]byte, error) { return json.Marshal(r) }
+	s.In = strings.NewReader("\n")
+	_ = s.Grant(r.ID, 30)
+	if !strings.Contains(out.String(), "申請 120 分 → 許可 30 分") {
+		t.Fatal(out)
+	}
+}
+
 func TestConfirmShowsOtherResidentAndUnknownMarkersWithoutBlocking(t *testing.T) {
 	s, r, out := session(t)
 	s.Agent.Targets[0].Source = config.Sources{"192.0.2.9/32", "192.0.2.3/32"}
@@ -258,24 +268,51 @@ func TestListEscapesUntrustedTerminalText(t *testing.T) {
 	}
 }
 
+func TestListKeepsSSHAndKubeVisibleBesideUnknownKinds(t *testing.T) {
+	s, r, out := session(t)
+	k := access.Request{RequestFields: r.RequestFields, Kube: access.KubeRequest{Permission: "repair"}}
+	k.ID, k.Kind = "req-8", "kube"
+	future := struct {
+		access.RequestFields
+		Future map[string]string `json:"future"`
+	}{r.RequestFields, map[string]string{"scope": "hidden"}}
+	future.ID, future.Kind = "req-9", "future"
+	s.Call = func(string, string, []byte) ([]byte, error) {
+		return json.Marshal(map[string]any{"version": 1, "requests": []any{r, future, k}})
+	}
+	if err := s.List(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"req-7 pending ssh", "alpha", "req-9", "更新", "req-8 pending kube", "repair"} {
+		if !strings.Contains(out.String(), want) || strings.Contains(out.String(), "hidden") {
+			t.Fatal(out.String())
+		}
+	}
+}
+
 func TestDenySendsOnlyReasonAndEnvelope(t *testing.T) {
-	s, r, _ := session(t)
-	s.In = strings.NewReader("見送り\n")
-	s.Call = func(op, id string, body []byte) ([]byte, error) {
-		if op == "show" {
+	for _, kind := range []string{"ssh", "kube"} {
+		s, r, out := session(t)
+		if kind == "kube" {
+			r.Kind, r.SSH, r.Kube.Permission = kind, access.SSHRequest{}, "repair"
+		}
+		s.In = strings.NewReader("見送り\n")
+		s.Call = func(op, id string, body []byte) ([]byte, error) {
+			if op == "show" {
+				return json.Marshal(r)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 5 || got["decision"] != "denied" || got["reason"] != "見送り" || got["kind"] != kind || got["id"] != r.ID || got["version"] != float64(1) {
+				t.Fatal("wrong denial")
+			}
+			r.Status, r.Response = "denied", body
 			return json.Marshal(r)
 		}
-		var got map[string]any
-		if err := json.Unmarshal(body, &got); err != nil {
-			t.Fatal(err)
+		if err := s.Deny(r.ID); err != nil || !strings.Contains(out.String(), kind) {
+			t.Fatal(err, out)
 		}
-		if len(got) != 5 || got["decision"] != "denied" || got["reason"] != "見送り" || got["kind"] != "ssh" || got["id"] != r.ID || got["version"] != float64(1) {
-			t.Fatal("wrong denial")
-		}
-		r.Status = "denied"
-		return json.Marshal(r)
-	}
-	if err := s.Deny(r.ID); err != nil {
-		t.Fatal(err)
 	}
 }
