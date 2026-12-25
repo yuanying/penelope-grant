@@ -22,7 +22,7 @@ func TestPendingBindsRequestToLookupAndClock(t *testing.T) {
 	for from, to := range map[string]string{
 		`"version": 1`: `"version": 2`, "req-7": "req-8", "iris": "jade", `"kind": "ssh"`: `"kind": "exec"`,
 		"pending": "withdrawn", "120": "481", "ssh-ed25519 ": "no-pty ssh-ed25519 ", `"alpha"`: `"alpha","alpha"`, `"plan": null,`: "", "none": "unknown",
-		"24T06": "25T06",
+		"24T06": "25T06", `"ssh": {`: `"kube":null,"ssh": {`,
 	} {
 		if _, err := access.Pending([]byte(strings.Replace(string(data), from, to, 1)), a, "req-7", now); err == nil {
 			t.Errorf("accepted %q", to)
@@ -30,6 +30,31 @@ func TestPendingBindsRequestToLookupAndClock(t *testing.T) {
 	}
 	if _, err := access.Pending(data, a, "req-7", now.Add(23*time.Hour)); err == nil {
 		t.Error("expired")
+	}
+}
+
+func TestKubeRequiresOnlyOnePermissionAndNoSSHFields(t *testing.T) {
+	const request = `{"version":1,"id":"req-8","kind":"kube","agent":"iris","status":"pending",
+		"created_at":"2026-12-23T06:00:00Z","expires_at":"2026-12-24T06:00:00Z",
+		"duration_minutes":60,"reason":"repair","plan":null,"review":"none",`
+	a := config.Agent{Name: "iris", Kinds: []string{"ssh"}}
+	for _, permission := range []string{"repair", "1" + strings.Repeat("-", 39)} {
+		if _, err := access.Show([]byte(request+`"kube":{"permission":"`+permission+`"}}`), a, "req-8"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fields := range []string{
+		`"kube":{"permission":"repair"},"ssh":null`,
+		`"kube":{"permission":"repair"},"ssh":{}`,
+		`"kube":{"permission":"repair","context":"other"}`,
+		`"kube":{"permission":"repair"},"other":true`,
+		`"kube":{"permission":"-repair"}`,
+		`"kube":{"permission":"` + strings.Repeat("a", 41) + `"}`,
+		`"kube":{}`,
+	} {
+		if _, err := access.Show([]byte(request+fields+"}"), a, "req-8"); err == nil {
+			t.Errorf("accepted %s", fields)
+		}
 	}
 }
 

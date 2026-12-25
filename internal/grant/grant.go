@@ -53,11 +53,24 @@ func (s Session) List() error {
 		return err
 	}
 	for _, r := range requests {
-		if _, err := fmt.Fprintf(s.Out, "%s %s %s %q %d 分 申請期限 %s 理由（未確認）%q\n", r.ID, r.Status, r.Kind, r.SSH.Targets, r.Minutes, r.Expires.Local().Format(time.RFC3339), r.Reason); err != nil {
+		if r.Kind != "ssh" && r.Kind != "kube" {
+			if _, err := fmt.Fprintf(s.Out, "%s: この版では読めない種類です。penelope-grant を更新してください\n", r.ID); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := fmt.Fprintf(s.Out, "%s %s %s %d 分 申請期限 %s 理由（未確認）%q\n", r.ID, r.Status, subject(r), r.Minutes, r.Expires.Local().Format(time.RFC3339), r.Reason); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func subject(r access.Request) string {
+	if r.Kind == "kube" {
+		return "kube " + r.Kube.Permission
+	}
+	return fmt.Sprintf("ssh %q", r.SSH.Targets)
 }
 
 func (s Session) pending(id string) (access.Request, error) {
@@ -81,7 +94,7 @@ func (s Session) Deny(id string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(s.Out, "%s/%s %q 理由（未確認）%q\n断る理由（住人に渡ります）: ", s.Agent.Name, id, r.SSH.Targets, r.Reason); err != nil {
+	if _, err := fmt.Fprintf(s.Out, "%s/%s %s 理由（未確認）%q\n断る理由（住人に渡ります）: ", s.Agent.Name, id, subject(r), r.Reason); err != nil {
 		return err
 	}
 	reason, err := s.answer()
@@ -121,6 +134,9 @@ func (s Session) Grant(id string, minutes int) error {
 	r, err := s.pending(id)
 	if err != nil {
 		return err
+	}
+	if r.Kind != "ssh" {
+		return errors.New("SSH の申請ではありません")
 	}
 	if err := config.CheckRequestKey(s.CAs, r.SSH.PublicKey); err != nil {
 		return err

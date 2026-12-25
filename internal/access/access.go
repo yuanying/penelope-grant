@@ -19,6 +19,12 @@ import (
 )
 
 type Request struct {
+	RequestFields
+	SSH  SSHRequest  `json:"ssh,omitzero"`
+	Kube KubeRequest `json:"kube,omitzero"`
+}
+
+type RequestFields struct {
 	Version  int            `json:"version"`
 	ID       string         `json:"id"`
 	Kind     string         `json:"kind"`
@@ -30,8 +36,34 @@ type Request struct {
 	Reason   string         `json:"reason"`
 	Plan     jsontext.Value `json:"plan"`
 	Review   string         `json:"review"`
-	SSH      SSHRequest     `json:"ssh"`
 	Response jsontext.Value `json:"response,omitzero"`
+}
+
+type KubeRequest struct {
+	Permission string `json:"permission"`
+}
+
+func (r *Request) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		RequestFields
+		Details map[string]jsontext.Value `json:",embed"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*r = Request{RequestFields: wire.RequestFields}
+	payload := wire.Details[r.Kind]
+	if len(wire.Details) != 1 || payload.Kind() != '{' {
+		return errInvalid
+	}
+	switch r.Kind {
+	case "ssh":
+		return json.Unmarshal(payload, &r.SSH, json.RejectUnknownMembers(true))
+	case "kube":
+		return json.Unmarshal(payload, &r.Kube, json.RejectUnknownMembers(true))
+	default:
+		return nil
+	}
 }
 
 type SSHRequest struct {
@@ -63,18 +95,19 @@ type Host struct {
 }
 
 var (
-	idPattern     = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
-	targetPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
-	errInvalid    = errors.New("申請の形式・住人・種類が不正です")
+	idPattern         = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
+	targetPattern     = regexp.MustCompile(`^[a-z0-9-]{1,63}$`)
+	permissionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+	errInvalid        = errors.New("申請の形式・住人・種類が不正です")
 )
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
 func (r Request) validate(a config.Agent) error {
-	if r.Version != 1 || r.Kind != "ssh" || !slices.Contains(a.Kinds, r.Kind) || r.Agent != a.Name || !ValidID(r.ID) ||
+	if r.Version != 1 || !a.SSH() || r.Kind == "" || r.Agent != a.Name || !ValidID(r.ID) ||
 		!slices.Contains([]string{"pending", "denied", "granted", "withdrawn", "expired"}, r.Status) ||
 		r.Created.IsZero() || r.Expires.Sub(r.Created) != 24*time.Hour || r.Minutes < 10 || r.Minutes > 480 ||
-		strings.TrimSpace(r.Reason) == "" || utf8.RuneCountInString(r.Reason) > 2000 || r.Review != "done" && r.Review != "none" {
+		strings.TrimSpace(r.Reason) == "" || strings.ContainsRune(r.Reason, 0) || utf8.RuneCountInString(r.Reason) > 2000 || r.Review != "done" && r.Review != "none" {
 		return errInvalid
 	}
 	if string(r.Plan) != "null" {
@@ -83,12 +116,18 @@ func (r Request) validate(a config.Agent) error {
 			return errInvalid
 		}
 		u, err := url.Parse(plan)
-		if err != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" {
+		if err != nil || u.Hostname() == "" || u.Scheme != "https" || utf8.RuneCountInString(plan) > 500 {
 			return errInvalid
 		}
 	}
 	if r.Status == "pending" && len(r.Response) > 0 && string(r.Response) != "null" {
 		return errInvalid
+	}
+	if r.Kind == "kube" && !permissionPattern.MatchString(r.Kube.Permission) {
+		return errInvalid
+	}
+	if r.Kind != "ssh" {
+		return nil
 	}
 	if len(r.SSH.Targets) < 1 || len(r.SSH.Targets) > 8 {
 		return errInvalid
@@ -105,7 +144,7 @@ func (r Request) validate(a config.Agent) error {
 // Show also accepts historical requests for revocation.
 func Show(data []byte, a config.Agent, id string) (Request, error) {
 	var r Request
-	if json.Unmarshal(data, &r, json.RejectUnknownMembers(true)) != nil || r.ID != id {
+	if json.Unmarshal(data, &r, json.RejectUnknownMembers(true)) != nil || r.ID != id || r.Kind != "ssh" && r.Kind != "kube" {
 		return r, errInvalid
 	}
 	if err := r.validate(a); err != nil {

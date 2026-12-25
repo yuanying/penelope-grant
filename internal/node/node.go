@@ -264,6 +264,9 @@ func (s Session) lookup(id string, req *request) ([]string, []receipt.Record, er
 		if err != nil {
 			return nil, nil, err
 		}
+		if shown.Kind != "ssh" {
+			return nil, nil, errors.New("SSH の申請ではありません。kube の印を確認してください")
+		}
 		req.Key = shown.SSH.PublicKey
 		req.Since = shown.Created.Unix()
 		return shown.SSH.Targets, nil, nil
