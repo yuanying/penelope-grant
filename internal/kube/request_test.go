@@ -15,6 +15,7 @@ import (
 	"github.com/yuanying/penelope-grant/internal/access"
 	"github.com/yuanying/penelope-grant/internal/cert"
 	"github.com/yuanying/penelope-grant/internal/grant"
+	"github.com/yuanying/penelope-grant/internal/receipt"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -48,6 +49,19 @@ func TestKubeRequestRejectsOutOfScopeBeforeSigning(t *testing.T) {
 				t.Fatal("accepted")
 			}
 		})
+	}
+}
+
+func TestKubeCannotReuseSSHReceiptID(t *testing.T) {
+	s := example()
+	s.Store = receipt.Store(t.TempDir() + "/receipts")
+	if err := s.Store.Save(receipt.Record{Agent: "iris", ID: "req-8", State: "delivered"}, true); err != nil {
+		t.Fatal(err)
+	}
+	s.run = func(time.Duration, []string, []byte) ([]byte, int) { return []byte("[]"), 0 }
+	s.Sign = func(cert.Spec) (string, error) { t.Fatal("signed with ambiguous ID"); return "", nil }
+	if _, err := s.GrantRequest(pendingRepair(), time.Hour); err == nil {
+		t.Fatal("ambiguous ID")
 	}
 }
 

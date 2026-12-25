@@ -55,6 +55,16 @@ type issued struct {
 }
 
 func (s Session) GrantRequest(r access.Request, duration time.Duration) (access.Response, error) {
+	if r.Agent != s.Agent.Name || strings.HasPrefix(r.ID, "-") {
+		return access.Response{}, errors.New("申請の住人か ID が不正です")
+	}
+	exists, err := s.hasReceipt(r.Agent, r.ID)
+	if err != nil {
+		return access.Response{}, err
+	}
+	if exists {
+		return access.Response{}, errors.New("同じ ID の SSH の控えがあります")
+	}
 	return s.grant(r.Kube.Permission, duration, "", r.ID, &r)
 }
 

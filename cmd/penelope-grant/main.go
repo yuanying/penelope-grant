@@ -129,11 +129,17 @@ func run(args []string) error {
 		fmt.Printf("CA %s %s %s\n", ca.Label, fp, expiry)
 	}
 	ks := kube.Session{Kube: cfg.Kube, Planes: cfg.ControlPlanes(), Out: os.Stdout}
-	if op == "revoke" && (strings.HasPrefix(id, "mac-") || strings.HasPrefix(id, "file-")) && cfg.Kube != nil {
-		return ks.ByID(id, cfg.Agents, *agent)
-	}
 	home, homeErr := os.UserHomeDir()
 	store := receipt.Store(filepath.Join(home, ".local", "state", "penelope-grant"))
+	if nodeOp && op == "revoke" && id != "--all" && cfg.Kube != nil {
+		if homeErr != nil {
+			return homeErr
+		}
+		ks.Store = store
+		if handled, err := ks.RevokeID(id, cfg.Agents, *agent); err != nil || handled {
+			return err
+		}
+	}
 	if oneCA {
 		if homeErr != nil {
 			return homeErr

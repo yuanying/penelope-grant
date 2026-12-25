@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/yuanying/penelope-grant/internal/config"
+	"github.com/yuanying/penelope-grant/internal/receipt"
 )
 
 func TestExpiredMarkerStillBlocksSigning(t *testing.T) {
@@ -42,11 +43,54 @@ func TestRevokeByIDUsesMarkerAndConfiguredRoute(t *testing.T) {
 			return nil, 255
 		}
 	}
-	if err := s.ByID("mac-20260101-abcd", agents, ""); err != nil {
+	if handled, err := s.RevokeID("mac-20260101-abcd", agents, ""); err != nil || !handled {
 		t.Fatal(err)
 	}
 	if !strings.Contains(route, "admin@192.0.2.1") || !strings.Contains(route, "patch secret windows") {
 		t.Fatal("wrong cleanup destination")
+	}
+}
+
+func TestRevokeRequestIDLeavesLocalSSHReceiptToNodeEvenOffline(t *testing.T) {
+	s := example()
+	s.Store = receipt.Store(t.TempDir() + "/receipts")
+	if err := s.Store.Save(receipt.Record{Agent: "iris", ID: "req-7", State: "uncertain"}, true); err != nil {
+		t.Fatal(err)
+	}
+	s.run = func(time.Duration, []string, []byte) ([]byte, int) {
+		t.Fatal("SSH revocation depended on the issuer")
+		return nil, 255
+	}
+	handled, err := s.RevokeID("req-7", []config.Agent{s.Agent}, "iris")
+	if handled || err != nil {
+		t.Fatal(handled, err)
+	}
+}
+
+func TestRevokeRequestIDClosesOnlyMatchingResidentMarker(t *testing.T) {
+	for _, selected := range []string{"", "iris", "jade"} {
+		s := example()
+		s.Store = receipt.Store(t.TempDir() + "/receipts")
+		var closed string
+		s.run = func(_ time.Duration, args []string, _ []byte) ([]byte, int) {
+			cmd := strings.Join(args, " ")
+			if strings.HasSuffix(cmd, " show") {
+				return []byte("[" + strings.Replace(marker, "mac-20260101-abcd", "req-8", 1) + "]"), 0
+			}
+			if _, pair, found := strings.Cut(cmd, " revoke "); found {
+				closed = pair
+				return []byte(`{"closed":true}`), 0
+			}
+			return nil, 0
+		}
+		handled, err := s.RevokeID("req-8", []config.Agent{s.Agent, {Name: "jade"}}, selected)
+		if selected == "jade" {
+			if err == nil || closed != "" {
+				t.Fatal("closed another resident's marker")
+			}
+		} else if !handled || err != nil || closed != "iris repair" {
+			t.Fatal(handled, err, closed)
+		}
 	}
 }
 
